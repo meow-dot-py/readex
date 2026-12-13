@@ -10,6 +10,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import dev.nestorida.readex.ReadexApp
+import dev.nestorida.readex.data.remote.SessionExpiredException
 import dev.nestorida.readex.data.repository.SyncScheduler
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -24,6 +25,9 @@ class LibrarySyncWorker(
             container.accountRepository.initialize()
             val owner = container.accountRepository.identity.value ?: return Result.success()
             container.accountRepository.flushPending(owner.id)
+            Result.success()
+        } catch (_: SessionExpiredException) {
+            // Retrying cannot help; the queued changes wait until the account reconnects.
             Result.success()
         } catch (_: IOException) {
             Result.retry()

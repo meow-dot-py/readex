@@ -12,7 +12,9 @@ import dev.nestorida.readex.data.local.security.SessionStore
 import dev.nestorida.readex.data.local.security.StoredOAuthSession
 import dev.nestorida.readex.data.local.security.VaultReadResult
 import dev.nestorida.readex.data.remote.MangaDexGateway
+import dev.nestorida.readex.data.remote.OAuthTokenException
 import dev.nestorida.readex.data.remote.RemoteApiException
+import dev.nestorida.readex.data.remote.SessionExpiredException
 import dev.nestorida.readex.domain.model.ContentRating
 import dev.nestorida.readex.domain.model.CustomList
 import dev.nestorida.readex.domain.model.LibraryEntryView
@@ -31,7 +33,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 
 interface SyncScheduler {
     fun scheduleLibraryFlush()
@@ -97,13 +104,26 @@ class AccountRepository(
                 put("client_secret", clientSecret)
                 put("username", username)
                 put("password", password)
-                if (totp.isNotBlank()) put("totp", totp)
+                // Keycloak's direct-grant OTP parameter is `otp` (`totp` is only a legacy fallback).
+                if (totp.isNotBlank()) put("otp", totp)
             }
-            val token = gateway.requestToken(form)
+            val token = try {
+                gateway.requestToken(form)
+            } catch (e: OAuthTokenException) {
+                throw e
+            } catch (e: IOException) {
+                throw friendlyNetworkError(e)
+            } catch (e: SerializationException) {
+                throw IOException("MangaDex sent an unexpected sign-in response. Try again later.")
+            }
             val me = try {
                 gateway.getMe(token.accessToken)
             } catch (e: RemoteApiException) {
                 throw IOException("MangaDex issued the token, but fetching your profile failed (HTTP ${e.statusCode}).")
+            } catch (e: IOException) {
+                throw friendlyNetworkError(e)
+            } catch (e: SerializationException) {
+                throw IOException("MangaDex sent an unexpected profile response. Try again later.")
             }
             val session = StoredOAuthSession(
                 ownerId = me.id,
@@ -114,7 +134,11 @@ class AccountRepository(
                 refreshToken = token.refreshToken.orEmpty(),
                 expiresAtMillis = nowMillis() + token.expiresIn * 1000L,
             )
-            vault.save(session)
+            try {
+                vault.save(session)
+            } catch (e: Exception) {
+                throw IOException("Signed in, but the session couldn't be stored securely on this device.")
+            }
             publish(session)
             _sessionWarning.value = null
             initialized = true
@@ -360,20 +384,25 @@ class AccountRepository(
         if (pending.isEmpty()) return 0
         var flushed = 0
         for (mutation in pending) {
-            when (mutation.mutationType) {
-                TYPE_STATUS -> {
-                    val statusOrNull = mutation.payload.ifBlank { null }
-                    withValidToken(ownerId) { token ->
-                        gateway.updateReadingStatus(token, mutation.mangaId, statusOrNull)
+            try {
+                when (mutation.mutationType) {
+                    TYPE_STATUS -> {
+                        val statusOrNull = mutation.payload.ifBlank { null }
+                        withValidToken(ownerId) { token ->
+                            gateway.updateReadingStatus(token, mutation.mangaId, statusOrNull)
+                        }
+                    }
+                    TYPE_READ -> {
+                        val chapterId = mutation.chapterId ?: continue
+                        val read = mutation.payload == "1"
+                        withValidToken(ownerId) { token ->
+                            gateway.updateReadMarker(token, mutation.mangaId, chapterId, read)
+                        }
                     }
                 }
-                TYPE_READ -> {
-                    val chapterId = mutation.chapterId ?: continue
-                    val read = mutation.payload == "1"
-                    withValidToken(ownerId) { token ->
-                        gateway.updateReadMarker(token, mutation.mangaId, chapterId, read)
-                    }
-                }
+            } catch (e: RemoteApiException) {
+                // A mutation MangaDex will never accept (deleted title, bad payload) must not block the queue forever.
+                if (e.statusCode !in PERMANENT_MUTATION_FAILURES) throw e
             }
             libraryDao.acknowledgeMutation(ownerId, mutation.dedupeKey, mutation.payload)
             flushed++
@@ -401,14 +430,19 @@ class AccountRepository(
     }
 
     private suspend fun refreshSessionLocked(session: StoredOAuthSession): StoredOAuthSession {
-        val reply = gateway.requestToken(
-            mapOf(
-                "grant_type" to "refresh_token",
-                "client_id" to session.clientId,
-                "client_secret" to session.clientSecret,
-                "refresh_token" to session.refreshToken,
-            ),
-        )
+        if (session.refreshToken.isBlank()) expireSessionLocked()
+        val reply = try {
+            gateway.requestToken(
+                mapOf(
+                    "grant_type" to "refresh_token",
+                    "client_id" to session.clientId,
+                    "client_secret" to session.clientSecret,
+                    "refresh_token" to session.refreshToken,
+                ),
+            )
+        } catch (e: OAuthTokenException) {
+            if (e.isSessionDead) expireSessionLocked() else throw e
+        }
         val updated = session.copy(
             accessToken = reply.accessToken,
             refreshToken = reply.refreshToken?.takeIf { it.isNotBlank() } ?: session.refreshToken,
@@ -419,9 +453,33 @@ class AccountRepository(
         return updated
     }
 
+    /**
+     * Drops a session that can no longer be refreshed. Pending mutations stay in Room scoped to the
+     * owner ID, so they flush again only if the same account reconnects.
+     */
+    private fun expireSessionLocked(): Nothing {
+        vault.clear()
+        publish(null)
+        val message = "Your MangaDex session expired. Reconnect your account to keep syncing."
+        _sessionWarning.value = message
+        throw SessionExpiredException(message)
+    }
+
+    private fun friendlyNetworkError(e: IOException): IOException = when (e) {
+        is UnknownHostException, is ConnectException ->
+            IOException("Couldn't reach MangaDex. Check your internet connection and try again.")
+        is SocketTimeoutException ->
+            IOException("MangaDex took too long to respond. Try again.")
+        is SSLException ->
+            IOException("Secure connection to MangaDex failed. Check the device date/time and network.")
+        else ->
+            IOException("Network error while contacting MangaDex. Try again.")
+    }
+
     companion object {
         private const val REFRESH_SKEW_MILLIS = 20_000L
         private const val TYPE_STATUS = "STATUS"
         private const val TYPE_READ = "READ_MARKER"
+        private val PERMANENT_MUTATION_FAILURES = setOf(400, 403, 404, 410)
     }
 }

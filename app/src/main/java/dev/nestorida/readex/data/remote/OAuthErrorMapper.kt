@@ -24,6 +24,24 @@ class RemoteApiException(
     }
 }
 
+/** Token-endpoint failure with the sanitized OAuth error code (never the raw description). */
+class OAuthTokenException(
+    val statusCode: Int,
+    val errorCode: String,
+    message: String,
+) : IOException(message) {
+    /** True when retrying with the same client/refresh token can never succeed. */
+    val isSessionDead: Boolean
+        get() = errorCode in DEAD_SESSION_CODES
+
+    private companion object {
+        val DEAD_SESSION_CODES = setOf("invalid_grant", "invalid_client", "unauthorized_client")
+    }
+}
+
+/** Thrown after a refresh proves the stored session is unusable; the session has already been cleared. */
+class SessionExpiredException(message: String) : IOException(message)
+
 @Serializable
 private data class OAuthErrorBody(
     val error: String = "",
@@ -33,9 +51,9 @@ private data class OAuthErrorBody(
 object OAuthErrorMapper {
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun mapTokenFailure(status: Int, rawBody: String, refreshing: Boolean): IOException {
+    fun mapTokenFailure(status: Int, rawBody: String, refreshing: Boolean): OAuthTokenException {
         if (status == 429) {
-            return IOException("Too many sign-in attempts. Please wait a moment and try again.")
+            return OAuthTokenException(status, "rate_limited", "Too many sign-in attempts. Please wait a moment and try again.")
         }
         val parsed = runCatching { json.decodeFromString<OAuthErrorBody>(rawBody) }.getOrNull()
         val code = parsed?.error.orEmpty()
@@ -61,8 +79,8 @@ object OAuthErrorMapper {
             "temporarily_unavailable", "server_error" ->
                 "The MangaDex authentication service is temporarily unavailable. Try again later."
             else ->
-                return IOException("MangaDex token request failed (HTTP $status).")
+                return OAuthTokenException(status, "", "MangaDex token request failed (HTTP $status).")
         }
-        return IOException("MangaDex sign-in failed (HTTP $status · $code). $hint")
+        return OAuthTokenException(status, code, "MangaDex sign-in failed (HTTP $status · $code). $hint")
     }
 }

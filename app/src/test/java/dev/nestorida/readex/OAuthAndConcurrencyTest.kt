@@ -47,6 +47,32 @@ class OAuthAndConcurrencyTest {
     }
 
     @Test
+    fun oauthErrorMapperFlagsOnlyUnrecoverableSessions() {
+        // Real body returned by auth.mangadex.org for a fake personal client (verified 2026-12-13).
+        val realInvalidClient = OAuthErrorMapper.mapTokenFailure(
+            status = 401,
+            rawBody = """{"error":"invalid_client","error_description":"Invalid client or Invalid client credentials"}""",
+            refreshing = false,
+        )
+        assertEquals("invalid_client", realInvalidClient.errorCode)
+        assertTrue(realInvalidClient.isSessionDead)
+        assertTrue(realInvalidClient.message.orEmpty().contains("personal-client"))
+
+        val badPassword = OAuthErrorMapper.mapTokenFailure(
+            status = 401,
+            rawBody = """{"error":"invalid_grant","error_description":"Invalid user credentials"}""",
+            refreshing = false,
+        )
+        assertTrue(badPassword.message.orEmpty().contains("username or password"))
+
+        assertFalse(OAuthErrorMapper.mapTokenFailure(429, "", true).isSessionDead)
+        assertFalse(OAuthErrorMapper.mapTokenFailure(503, "<html></html>", true).isSessionDead)
+        assertFalse(
+            OAuthErrorMapper.mapTokenFailure(503, """{"error":"temporarily_unavailable"}""", true).isSessionDead,
+        )
+    }
+
+    @Test
     fun concurrencyGateHonorsDynamicLimits() = runBlocking {
         val gate = DynamicConcurrencyGate(initialLimit = 1)
         for (limit in 1..4) {

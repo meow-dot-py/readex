@@ -1,9 +1,7 @@
 package dev.nestorida.readex.ui.account
 
-import android.app.Activity
 import android.content.Intent
 import android.net.Uri
-import android.view.WindowManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -35,7 +33,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +47,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import dev.nestorida.readex.data.repository.AccountRepository
 import dev.nestorida.readex.domain.model.UserIdentity
 import dev.nestorida.readex.ui.theme.ReadexColors
@@ -66,20 +64,16 @@ fun AccountDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    DisposableEffect(identity == null) {
-        val window = (context as? Activity)?.window
-        if (identity == null) {
-            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-        onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-    }
+    // Shared with the sign-in form so the dialog can't be dismissed mid-login (that would cancel it).
+    var busy by remember { mutableStateOf(false) }
 
     Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        onDismissRequest = { if (!busy) onDismiss() },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            // The dialog owns its own window, so FLAG_SECURE must be set here, not on the Activity.
+            securePolicy = if (identity == null) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
+        ),
     ) {
         Surface(
             modifier = Modifier
@@ -105,7 +99,7 @@ fun AccountDialog(
                         style = MaterialTheme.typography.headlineMedium,
                         color = ReadexColors.Ink,
                     )
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = onDismiss, enabled = !busy) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close", tint = ReadexColors.Muted)
                     }
                 }
@@ -177,7 +171,6 @@ fun AccountDialog(
                     var clientId by remember { mutableStateOf("") }
                     var clientSecret by remember { mutableStateOf("") }
                     var totp by remember { mutableStateOf("") }
-                    var busy by remember { mutableStateOf(false) }
                     var error by remember { mutableStateOf<String?>(null) }
 
                     Text(
