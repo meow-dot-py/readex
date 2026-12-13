@@ -7,6 +7,7 @@ import dev.nestorida.readex.data.remote.MangaDataDto
 import dev.nestorida.readex.data.remote.MangaDexMappers
 import dev.nestorida.readex.data.remote.RelationshipDto
 import dev.nestorida.readex.domain.model.ContentRating
+import dev.nestorida.readex.domain.model.formatIsoChapterDate
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -15,6 +16,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDate
+import java.time.ZoneOffset
 
 class ContentPolicyAndMappersTest {
 
@@ -111,5 +114,17 @@ class ContentPolicyAndMappersTest {
         assertEquals("Ch. 61", chapter.shortNumber)
         assertEquals("Glasshouse Scans", chapter.scanlationGroup)
         assertFalse(chapter.isExternal)
+    }
+
+    @Test
+    fun chapterDateFormatsRelativeAndAbsoluteDates() {
+        val today = LocalDate.of(2026, 12, 13)
+        val utc = ZoneOffset.UTC
+        assertEquals("Today", formatIsoChapterDate("2026-12-13T03:00:00+00:00", utc, today))
+        assertEquals("Yesterday", formatIsoChapterDate("2026-12-12T18:30:00+00:00", utc, today))
+        assertEquals("4d ago", formatIsoChapterDate("2026-12-09T12:00:00+00:00", utc, today))
+        assertEquals("Oct 5", formatIsoChapterDate("2026-10-05T12:00:00+00:00", utc, today))
+        assertEquals("Nov 18, 2024", formatIsoChapterDate("2024-11-18T12:00:00+00:00", utc, today))
+        assertNull(formatIsoChapterDate(null, utc, today))
     }
 }

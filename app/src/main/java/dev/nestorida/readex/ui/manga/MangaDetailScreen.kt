@@ -495,19 +495,35 @@ private fun ChapterRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            val dateText = remember(chapter.publishedAt) { chapter.formattedDate() }
             val meta = listOfNotNull(
                 ReadingLanguage.shortLabelFor(chapter.languageCode),
                 chapter.scanlationGroup,
-                chapter.pagesCount.takeIf { it > 0 && !chapter.isExternal }?.let { "$it pages" },
+                chapter.pagesCount.takeIf { it > 0 && !chapter.isExternal }?.let { "${it}p" },
                 if (chapter.isExternal) "External" else null,
             ).joinToString(" · ")
-            Text(
-                text = meta,
-                style = MaterialTheme.typography.bodySmall,
-                color = ReadexColors.Muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ReadexColors.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!dateText.isNullOrBlank()) {
+                    Text(
+                        text = dateText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ReadexColors.Muted.copy(alpha = 0.85f),
+                        maxLines = 1,
+                    )
+                }
+            }
         }
         if (chapter.isExternal) {
             Icon(

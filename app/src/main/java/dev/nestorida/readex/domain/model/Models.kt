@@ -1,5 +1,13 @@
 package dev.nestorida.readex.domain.model
 
+import java.time.Instant
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
+
 /**
  * MangaDex content ratings supported by Readex.
  * `pornographic` is permanently excluded across catalog, library, and downloads.
@@ -136,6 +144,31 @@ data class Chapter(
             chapter?.takeIf { it.isNotBlank() }?.let { "Ch. $it" },
             title?.takeIf { it.isNotBlank() },
         ).joinToString(" · ").ifBlank { "Unnumbered chapter" }
+
+    fun formattedDate(
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        today: LocalDate = LocalDate.now(zoneId),
+    ): String? = formatIsoChapterDate(publishedAt, zoneId, today)
+}
+
+fun formatIsoChapterDate(
+    isoTimestamp: String?,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    today: LocalDate = LocalDate.now(zoneId),
+): String? {
+    if (isoTimestamp.isNullOrBlank()) return null
+    val instant = runCatching { OffsetDateTime.parse(isoTimestamp).toInstant() }
+        .recoverCatching { Instant.parse(isoTimestamp) }
+        .getOrNull() ?: return null
+    val date = instant.atZone(zoneId).toLocalDate()
+    val daysAgo = ChronoUnit.DAYS.between(date, today)
+    return when {
+        daysAgo == 0L -> "Today"
+        daysAgo == 1L -> "Yesterday"
+        daysAgo in 2L..6L -> "${daysAgo}d ago"
+        date.year == today.year -> date.format(DateTimeFormatter.ofPattern("MMM d", Locale.ENGLISH))
+        else -> date.format(DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH))
+    }
 }
 
 data class ChapterManifest(
