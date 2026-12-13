@@ -100,16 +100,10 @@ app/src/main/java/<package>/
 
 ---
 
-## 5. Open Decisions (Pending M's Sign-off)
+## 5. Confirmed Product Decisions
 
-1. **Offline storage model (Phase 3)**:
-   - `plan.md` specifies **SAF user-chosen visible folder** (`Readex/<manga>/Ch 061 [EN].cbz`).
-   - Codex's `README.md` switched to **app-private storage + manual CBZ export**.
-   - *Recommendation*: Stick to `plan.md` (direct SAF folder with persistent URI permission) so files are immediately visible and deletable from any Android file manager, with temp staging in app cache before atomic copy into SAF.
-2. **Content rating default**:
-   - Currently hardcoded to `safe` only (hides `suggestive` manga like many mainstream seinen/shonen titles, even inside your own library).
-   - *Recommendation*: Default catalog to `safe` + `suggestive` (configurable in Rules, with optional `erotica`), and **never** hide titles that already belong to the user's MangaDex library.
-3. **Application ID**:
-   - Keep `app.readex.reader` (preserves upgrade path if Readex 0.2.x is already installed on your phone) or change to `dev.nestorida.readex` (matches `NotasApp` convention)?
-4. **Execution order**:
-   - Do **Phase 2.5 (architectural + visual overhaul)** first so Phases 3 & 4 build on clean Room/OkHttp/Coil/Compose foundations, rather than piling downloads & WorkManager on top of the Codex monolith.
+1. **Clean-slate rebuild**: Start fresh from 0 inside `C:\Users\Usuario\dev\Readex` (keeping the visual design system, MangaDex OpenAPI reference, and Gradle wrapper; discarding Codex's minified prototype code).
+2. **Application ID & Brand**: `dev.nestorida.readex` (matches `dev.nestorida.notes`), app name **Readex**, refreshed editorial adaptive icon.
+3. **Content ratings**: `safe`, `suggestive`, and `erotica` are available and configurable in Rules (all three enabled by default); **`pornographic` is permanently excluded** from catalog queries, library sync, and downloads.
+4. **Offline storage model (Phase 3)**: Direct user-chosen visible folder via Android SAF (`Readex/<manga>/Ch 061 [EN].cbz`), staging downloads in app cache before atomic publish into SAF.
+

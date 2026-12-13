@@ -1,0 +1,530 @@
+package dev.nestorida.readex.ui.manga
+
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.nestorida.readex.data.repository.AccountRepository
+import dev.nestorida.readex.data.repository.CatalogRepository
+import dev.nestorida.readex.domain.model.AppPreferences
+import dev.nestorida.readex.domain.model.Chapter
+import dev.nestorida.readex.domain.model.Manga
+import dev.nestorida.readex.domain.model.ReadingLanguage
+import dev.nestorida.readex.domain.model.ReadingStatus
+import dev.nestorida.readex.domain.model.UserIdentity
+import dev.nestorida.readex.ui.components.EmptyStateBox
+import dev.nestorida.readex.ui.components.ErrorBanner
+import dev.nestorida.readex.ui.components.MangaCoverImage
+import dev.nestorida.readex.ui.components.TagPill
+import dev.nestorida.readex.ui.theme.ReadexColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun MangaDetailScreen(
+    mangaId: String,
+    initialManga: Manga?,
+    identity: UserIdentity?,
+    preferences: AppPreferences,
+    catalogRepository: CatalogRepository,
+    accountRepository: AccountRepository,
+    onBack: () -> Unit,
+    onOpenChapter: (manga: Manga, chapter: Chapter, allLoadedChapters: List<Chapter>) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var manga by remember(mangaId) { mutableStateOf(initialManga) }
+    var detailError by remember(mangaId) { mutableStateOf<String?>(null) }
+    var selectedLangCode by rememberSaveable(mangaId) { mutableStateOf("") }
+    var chapters by remember(mangaId) { mutableStateOf<List<Chapter>>(emptyList()) }
+    var hasMoreChapters by remember(mangaId) { mutableStateOf(false) }
+    var chapterOffset by remember(mangaId) { mutableIntStateOf(0) }
+    var loadingChapters by remember(mangaId) { mutableStateOf(true) }
+    var chaptersError by remember(mangaId) { mutableStateOf<String?>(null) }
+    var retryTick by remember { mutableIntStateOf(0) }
+    var synopsisExpanded by rememberSaveable(mangaId) { mutableStateOf(false) }
+    var statusNotice by remember(mangaId) { mutableStateOf<String?>(null) }
+
+    val readingStatus by accountRepository
+        .observeReadingStatus(identity?.id, mangaId)
+        .collectAsState(initial = null)
+    val readMarkers by accountRepository
+        .observeReadMarkers(identity?.id, mangaId)
+        .collectAsState(initial = emptySet())
+
+    LaunchedEffect(mangaId, retryTick) {
+        if (manga == null) {
+            manga = catalogRepository.getCachedManga(mangaId)
+        }
+        try {
+            manga = catalogRepository.getMangaDetail(mangaId)
+            detailError = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (manga == null) detailError = e.localizedMessage ?: "Could not load manga details."
+        }
+    }
+
+    LaunchedEffect(mangaId, identity?.id, retryTick) {
+        if (identity != null) {
+            try {
+                accountRepository.refreshMangaState(identity.id, mangaId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                statusNotice = "Showing locally cached read markers."
+            }
+        }
+    }
+
+    val activeLanguages = remember(selectedLangCode, preferences.enabledLanguages) {
+        ReadingLanguage.fromApi(selectedLangCode)?.let { listOf(it) }
+            ?: preferences.enabledLanguages.toList()
+    }
+
+    LaunchedEffect(mangaId, activeLanguages, preferences.enabledContentRatings, chapterOffset, retryTick) {
+        loadingChapters = true
+        chaptersError = null
+        try {
+            val page = catalogRepository.getChapters(
+                mangaId = mangaId,
+                languages = activeLanguages,
+                contentRatings = preferences.enabledContentRatings,
+                offset = chapterOffset,
+                limit = 60,
+            )
+            chapters = if (chapterOffset == 0) page.items else (chapters + page.items).distinctBy { it.id }
+            hasMoreChapters = page.hasMore
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            chaptersError = e.localizedMessage ?: "Could not load chapters."
+        } finally {
+            loadingChapters = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ReadexColors.Paper)
+            .statusBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = ReadexColors.Ink)
+            }
+            Text(
+                text = manga?.title ?: "Series",
+                style = MaterialTheme.typography.titleMedium,
+                color = ReadexColors.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        HorizontalDivider(color = ReadexColors.Border)
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            detailError?.let { msg ->
+                item(key = "detail-error") {
+                    ErrorBanner(message = msg, onRetry = { retryTick++ })
+                }
+            }
+
+            manga?.let { currentManga ->
+                item(key = "hero-meta") {
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            MangaCoverImage(
+                                url = currentManga.coverUrl,
+                                title = currentManga.title,
+                                cornerRadius = 10.dp,
+                                modifier = Modifier
+                                    .width(108.dp)
+                                    .aspectRatio(0.71f),
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = currentManga.title,
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    color = ReadexColors.Ink,
+                                )
+                                if (currentManga.author.isNotBlank()) {
+                                    Text(
+                                        text = currentManga.author,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ReadexColors.AccentSoft,
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    currentManga.publicationStatus.takeIf { it.isNotBlank() }?.let {
+                                        TagPill(it.replaceFirstChar { ch -> ch.uppercase() })
+                                    }
+                                    currentManga.year?.let { TagPill(it.toString()) }
+                                    TagPill(currentManga.contentRating.label)
+                                }
+
+                                if (identity != null) {
+                                    Spacer(Modifier.height(2.dp))
+                                    ReadingStatusPicker(
+                                        currentStatus = readingStatus,
+                                        onSelect = { newStatus ->
+                                            scope.launch {
+                                                statusNotice = "Saving..."
+                                                try {
+                                                    accountRepository.setReadingStatus(identity.id, currentManga, newStatus)
+                                                    statusNotice = if (newStatus == null) "Removed status." else "Saved as ${newStatus.label}."
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    statusNotice = e.localizedMessage ?: "Saved offline (will sync)."
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        statusNotice?.let {
+                            Text(text = it, style = MaterialTheme.typography.bodySmall, color = ReadexColors.Muted)
+                        }
+
+                        if (currentManga.description.isNotBlank()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { synopsisExpanded = !synopsisExpanded },
+                            ) {
+                                Text(
+                                    text = currentManga.description,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = ReadexColors.Muted,
+                                    maxLines = if (synopsisExpanded) Int.MAX_VALUE else 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (synopsisExpanded) "Show less" else "Read synopsis",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = ReadexColors.AccentSoft,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                            }
+                        }
+
+                        if (currentManga.tags.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                currentManga.tags.forEach { tag -> TagPill(tag) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "chapter-filters") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HorizontalDivider(color = ReadexColors.Border)
+                    Text(
+                        text = "Chapters",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = ReadexColors.Ink,
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val chips = listOf("" to "All") + ReadingLanguage.entries.map { it.apiCode to it.shortLabel }
+                        chips.forEach { (code, label) ->
+                            val selected = selectedLangCode == code
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    selectedLangCode = code
+                                    chapterOffset = 0
+                                },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = ReadexColors.SurfaceVariant,
+                                    labelColor = ReadexColors.Ink,
+                                    selectedContainerColor = ReadexColors.PillActiveBg,
+                                    selectedLabelColor = ReadexColors.AccentLight,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = ReadexColors.Border,
+                                    selectedBorderColor = ReadexColors.PillActiveBorder,
+                                ),
+                            )
+                        }
+                    }
+                    if (loadingChapters) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = ReadexColors.Accent,
+                            trackColor = ReadexColors.Border,
+                        )
+                    }
+                }
+            }
+
+            chaptersError?.let { msg ->
+                item(key = "chapter-error") {
+                    ErrorBanner(message = msg, onRetry = { retryTick++ })
+                }
+            }
+
+            if (!loadingChapters && chaptersError == null && chapters.isEmpty()) {
+                item(key = "chapter-empty") {
+                    EmptyStateBox("No chapters available in these languages.")
+                }
+            }
+
+            itemsIndexed(chapters, key = { _, c -> c.id }) { _, chapter ->
+                val isRead = chapter.id in readMarkers
+                ChapterRow(
+                    chapter = chapter,
+                    isRead = isRead,
+                    showReadToggle = identity != null,
+                    onOpen = {
+                        if (chapter.isExternal) {
+                            val uri = Uri.parse(chapter.externalUrl)
+                            if (uri.scheme in listOf("https", "http")) {
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                                    .onFailure {
+                                        Toast.makeText(context, "No browser available", Toast.LENGTH_SHORT).show()
+                                    }
+                            }
+                        } else {
+                            val currentManga = manga ?: Manga(id = mangaId, title = "Series", coverUrl = "")
+                            onOpenChapter(currentManga, chapter, chapters)
+                        }
+                    },
+                    onToggleRead = {
+                        if (identity != null) {
+                            scope.launch {
+                                runCatching {
+                                    accountRepository.setChapterRead(identity.id, mangaId, chapter.id, !isRead)
+                                }
+                            }
+                        }
+                    },
+                )
+                HorizontalDivider(color = ReadexColors.Border.copy(alpha = 0.6f))
+            }
+
+            if (hasMoreChapters && !loadingChapters) {
+                item(key = "more-chapters") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OutlinedButton(
+                            onClick = { chapterOffset += 60 },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ReadexColors.Border),
+                        ) {
+                            Text("Load older chapters", color = ReadexColors.AccentSoft, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReadingStatusPicker(
+    currentStatus: ReadingStatus?,
+    onSelect: (ReadingStatus?) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Surface(
+            onClick = { expanded = true },
+            shape = RoundedCornerShape(9.dp),
+            color = if (currentStatus != null) ReadexColors.PillActiveBg else ReadexColors.Card,
+            border = BorderStroke(1.dp, if (currentStatus != null) ReadexColors.PillActiveBorder else ReadexColors.Border),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = currentStatus?.label ?: "Add to library",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (currentStatus != null) ReadexColors.AccentLight else ReadexColors.Ink,
+                )
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = if (currentStatus != null) ReadexColors.AccentLight else ReadexColors.Muted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text("No reading status") },
+                onClick = {
+                    onSelect(null)
+                    expanded = false
+                },
+            )
+            ReadingStatus.entries.forEach { status ->
+                DropdownMenuItem(
+                    text = { Text(status.label) },
+                    onClick = {
+                        onSelect(status)
+                        expanded = false
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChapterRow(
+    chapter: Chapter,
+    isRead: Boolean,
+    showReadToggle: Boolean,
+    onOpen: () -> Unit,
+    onToggleRead: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen)
+            .padding(vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = chapter.displayLabel,
+                style = MaterialTheme.typography.titleMedium,
+                color = if (isRead) ReadexColors.Muted else ReadexColors.Ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val meta = listOfNotNull(
+                ReadingLanguage.shortLabelFor(chapter.languageCode),
+                chapter.scanlationGroup,
+                chapter.pagesCount.takeIf { it > 0 && !chapter.isExternal }?.let { "$it pages" },
+                if (chapter.isExternal) "External" else null,
+            ).joinToString(" · ")
+            Text(
+                text = meta,
+                style = MaterialTheme.typography.bodySmall,
+                color = ReadexColors.Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (chapter.isExternal) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                contentDescription = "Open external chapter",
+                tint = ReadexColors.AccentSoft,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+        if (showReadToggle) {
+            IconButton(onClick = onToggleRead) {
+                Icon(
+                    imageVector = if (isRead) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                    contentDescription = if (isRead) "Mark unread" else "Mark read",
+                    tint = if (isRead) ReadexColors.StatusCompletedText else ReadexColors.Muted,
+                )
+            }
+        }
+    }
+}

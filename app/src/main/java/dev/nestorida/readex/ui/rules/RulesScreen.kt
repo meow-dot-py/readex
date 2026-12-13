@@ -1,0 +1,263 @@
+package dev.nestorida.readex.ui.rules
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import dev.nestorida.readex.data.local.prefs.UserPreferencesRepository
+import dev.nestorida.readex.domain.model.AppPreferences
+import dev.nestorida.readex.domain.model.ContentRating
+import dev.nestorida.readex.domain.model.ReadingLanguage
+import dev.nestorida.readex.ui.components.EditorialCard
+import dev.nestorida.readex.ui.theme.ReadexColors
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun RulesScreen(
+    preferences: AppPreferences,
+    preferencesRepository: UserPreferencesRepository,
+) {
+    val scope = rememberCoroutineScope()
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        item(key = "header") {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Rules", style = MaterialTheme.typography.displayLarge, color = ReadexColors.Ink)
+                Text(
+                    text = "Choose your languages, content ratings, reader defaults, and download limits.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ReadexColors.Muted,
+                )
+            }
+        }
+
+        item(key = "languages") {
+            EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                Text("Reading languages", style = MaterialTheme.typography.headlineMedium, color = ReadexColors.Ink)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Used for catalog browsing, chapter feeds, and next-chapter automation.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ReadexColors.Muted,
+                )
+                Spacer(Modifier.height(12.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ReadingLanguage.entries.forEach { lang ->
+                        val selected = lang in preferences.enabledLanguages
+                        RuleChip(
+                            label = lang.label,
+                            selected = selected,
+                            onClick = { scope.launch { preferencesRepository.toggleLanguage(lang, !selected) } },
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "ratings") {
+            EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                Text("Content ratings", style = MaterialTheme.typography.headlineMedium, color = ReadexColors.Ink)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Choose which MangaDex ratings appear in Home and Explore. Pornographic titles are permanently excluded.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ReadexColors.Muted,
+                )
+                Spacer(Modifier.height(12.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ContentRating.entries.forEach { rating ->
+                        val selected = rating in preferences.enabledContentRatings
+                        RuleChip(
+                            label = rating.label,
+                            selected = selected,
+                            onClick = { scope.launch { preferencesRepository.toggleContentRating(rating, !selected) } },
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "reader-network") {
+            EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                Text("Page loading", style = MaterialTheme.typography.headlineMedium, color = ReadexColors.Ink)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "Simultaneous page loads: ${preferences.simultaneousPageLoads}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ReadexColors.Ink,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    (1..4).forEach { count ->
+                        RuleChip(
+                            label = count.toString(),
+                            selected = preferences.simultaneousPageLoads == count,
+                            onClick = { scope.launch { preferencesRepository.setSimultaneousLoads(count) } },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "Pages to preload ahead: ${preferences.pagesToPreload}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ReadexColors.Ink,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    (0..4).forEach { count ->
+                        RuleChip(
+                            label = count.toString(),
+                            selected = preferences.pagesToPreload == count,
+                            onClick = { scope.launch { preferencesRepository.setPagesToPreload(count) } },
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "downloads") {
+            EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                Text("Automatic downloads", style = MaterialTheme.typography.headlineMedium, color = ReadexColors.Ink)
+                Spacer(Modifier.height(10.dp))
+                ToggleRow(
+                    title = "Next chapter only",
+                    subtitle = "After finishing chapter 60, only one edition of 61 is downloaded. Reuploads and gaps are skipped.",
+                    checked = preferences.autoDownloadNextChapter,
+                    onCheckedChange = { scope.launch { preferencesRepository.setAutoDownload(it) } },
+                )
+                HorizontalDivider(color = ReadexColors.Border)
+                ToggleRow(
+                    title = "Wi-Fi only",
+                    subtitle = "Applies to automatic downloads. Notifications can still arrive on mobile data.",
+                    checked = preferences.wifiOnlyDownloads,
+                    onCheckedChange = { scope.launch { preferencesRepository.setWifiOnly(it) } },
+                )
+                HorizontalDivider(color = ReadexColors.Border)
+                ToggleRow(
+                    title = "Release notifications",
+                    subtitle = "Notify when the next eligible chapter appears.",
+                    checked = preferences.notificationsEnabled,
+                    onCheckedChange = { scope.launch { preferencesRepository.setNotificationsEnabled(it) } },
+                )
+                HorizontalDivider(color = ReadexColors.Border)
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Storage limit", style = MaterialTheme.typography.titleSmall, color = ReadexColors.Ink)
+                    Text(
+                        text = "${preferences.storageQuotaMb} MB",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ReadexColors.AccentSoft,
+                    )
+                }
+                Slider(
+                    value = preferences.storageQuotaMb.toFloat(),
+                    onValueChange = { value ->
+                        val snapped = (value / 50f).roundToInt() * 50
+                        scope.launch { preferencesRepository.setStorageQuotaMb(snapped) }
+                    },
+                    valueRange = 50f..2000f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = ReadexColors.Accent,
+                        activeTrackColor = ReadexColors.Accent,
+                        inactiveTrackColor = ReadexColors.Border,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuleChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label, fontWeight = FontWeight.SemiBold) },
+        colors = FilterChipDefaults.filterChipColors(
+            containerColor = ReadexColors.SurfaceVariant,
+            labelColor = ReadexColors.Ink,
+            selectedContainerColor = ReadexColors.PillActiveBg,
+            selectedLabelColor = ReadexColors.AccentLight,
+        ),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = selected,
+            borderColor = ReadexColors.Border,
+            selectedBorderColor = ReadexColors.PillActiveBorder,
+        ),
+    )
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = ReadexColors.Ink)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = ReadexColors.Muted)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = ReadexColors.OnAccent,
+                checkedTrackColor = ReadexColors.Accent,
+                uncheckedThumbColor = ReadexColors.Muted,
+                uncheckedTrackColor = ReadexColors.SurfaceVariant,
+            ),
+        )
+    }
+}

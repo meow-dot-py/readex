@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left open page -->
+    <path
+        android:fillColor="#F5EFEA"
+        android:pathData="M28,33c0,-2.2 1.8,-4 4,-4h14c4.4,0 8,3.6 8,8v38c-2.5,-2.8 -6,-4.4 -10,-4.4H32c-2.2,0 -4,-1.8 -4,-4V33z" />
+    <!-- Right open page -->
+    <path
+        android:fillColor="#E3D9D3"
+        android:pathData="M54,37c0,-4.4 3.6,-8 8,-8h14c2.2,0 4,1.8 4,4v33.6c0,2.2 -1.8,4 -4,4H64c-4,0 -7.5,1.6 -10,4.4V37z" />
+    <!-- Terracotta bookmark ribbon -->
+    <path
+        android:fillColor="#FF8953"
+        android:pathData="M61,27h11v27l-5.5,-4.4L61,54V27z" />
+    <!-- Spine shadow line -->
+    <path
+        android:fillColor="#C6B7B0"
+        android:pathData="M53.2,37h1.6v38h-1.6z" />
+</vector>

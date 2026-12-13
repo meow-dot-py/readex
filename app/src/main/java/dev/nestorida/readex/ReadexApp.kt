@@ -1,0 +1,84 @@
+package dev.nestorida.readex
+
+import android.app.Application
+import android.content.Context
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.memory.MemoryCache
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.crossfade
+import dev.nestorida.readex.data.local.db.ReadexDatabase
+import dev.nestorida.readex.data.local.prefs.UserPreferencesRepository
+import dev.nestorida.readex.data.local.security.KeystoreSessionVault
+import dev.nestorida.readex.data.remote.ApiRateLimiter
+import dev.nestorida.readex.data.remote.AtHomePageLoader
+import dev.nestorida.readex.data.remote.MangaDexApi
+import dev.nestorida.readex.data.repository.AccountRepository
+import dev.nestorida.readex.data.repository.CatalogRepository
+import dev.nestorida.readex.data.repository.ReaderRepository
+import dev.nestorida.readex.worker.WorkManagerSyncScheduler
+import okhttp3.OkHttpClient
+import okio.Path.Companion.toOkioPath
+import java.io.File
+
+class AppContainer(context: Context) {
+    private val appContext = context.applicationContext
+
+    val httpClient: OkHttpClient = MangaDexApi.defaultOkHttpClient()
+    val rateLimiter: ApiRateLimiter = ApiRateLimiter()
+    val api: MangaDexApi = MangaDexApi(httpClient = httpClient, rateLimiter = rateLimiter)
+    val pageLoader: AtHomePageLoader = AtHomePageLoader(context = appContext, httpClient = httpClient)
+
+    val database: ReadexDatabase = ReadexDatabase.build(appContext)
+    val preferencesRepository: UserPreferencesRepository = UserPreferencesRepository(appContext)
+    val sessionVault: KeystoreSessionVault = KeystoreSessionVault(appContext)
+
+    val catalogRepository: CatalogRepository = CatalogRepository(
+        api = api,
+        mangaDao = database.mangaDao(),
+    )
+
+    val accountRepository: AccountRepository = AccountRepository(
+        vault = sessionVault,
+        db = database,
+        gateway = api,
+        syncScheduler = WorkManagerSyncScheduler(appContext),
+    )
+
+    val readerRepository: ReaderRepository = ReaderRepository(
+        api = api,
+        pageLoader = pageLoader,
+        progressDao = database.readingProgressDao(),
+    )
+}
+
+class ReadexApp : Application(), SingletonImageLoader.Factory {
+    lateinit var container: AppContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        container = AppContainer(this)
+    }
+
+    override fun newImageLoader(context: Context): ImageLoader {
+        return ImageLoader.Builder(context)
+            .components {
+                add(OkHttpNetworkFetcherFactory(callFactory = { container.httpClient }))
+            }
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.20)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(context.cacheDir, "coil_covers").toOkioPath())
+                    .maxSizeBytes(80L * 1024L * 1024L)
+                    .build()
+            }
+            .crossfade(true)
+            .build()
+    }
+}
