@@ -1,0 +1,23 @@
+# Gradle / Android / Kotlin
+*.iml
+.gradle/
+.kotlin/
+/local.properties
+/.idea/
+/build/
+/app/build/
+/captures/
+
+# Signing & release artifacts
+keystore/
+keystore.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+
+# OS / editor / logs
+.DS_Store
+Thumbs.db
+*.log
+*.err
