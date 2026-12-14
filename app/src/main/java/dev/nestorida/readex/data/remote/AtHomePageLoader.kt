@@ -6,9 +6,12 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.SystemClock
 import android.util.LruCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -167,17 +170,22 @@ class AtHomePageLoader(
         }
     }
 
-    private fun downloadAndReport(url: String): ByteArray {
+    private suspend fun downloadAndReport(url: String): ByteArray {
         val started = SystemClock.elapsedRealtime()
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", MangaDexApi.USER_AGENT)
             .build()
+        val call = httpClient.newCall(request)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
         var ok = false
         var cached = false
         var bytesCount = 0L
+        var cancelledByCaller = false
         try {
-            httpClient.newCall(request).execute().use { response ->
+            call.execute().use { response ->
                 val code = response.code
                 if (code !in 200..299) {
                     throw RemoteApiException(
@@ -191,12 +199,21 @@ class AtHomePageLoader(
                 ok = true
                 return data
             }
+        } catch (e: IOException) {
+            if (call.isCanceled()) {
+                cancelledByCaller = true
+                throw CancellationException("Page fetch cancelled", e)
+            }
+            throw e
         } finally {
-            val duration = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
-            val host = runCatching { Uri.parse(url).host }.getOrNull()
-            if (host != null && host.endsWith(".mangadex.network", ignoreCase = true)) {
-                reportScope.launch {
-                    sendReport(url, ok, cached, bytesCount, duration)
+            cancelHandle?.dispose()
+            if (!cancelledByCaller) {
+                val duration = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
+                val host = runCatching { Uri.parse(url).host }.getOrNull()
+                if (host != null && host.endsWith(".mangadex.network", ignoreCase = true)) {
+                    reportScope.launch {
+                        sendReport(url, ok, cached, bytesCount, duration)
+                    }
                 }
             }
         }

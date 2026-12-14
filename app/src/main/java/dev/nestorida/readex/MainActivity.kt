@@ -1,12 +1,13 @@
 package dev.nestorida.readex
 
 import android.os.Bundle
+import android.os.SystemClock
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -14,17 +15,23 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.nestorida.readex.domain.model.AppPreferences
 import dev.nestorida.readex.domain.model.Chapter
 import dev.nestorida.readex.domain.model.DownloadState
@@ -42,14 +49,20 @@ import dev.nestorida.readex.ui.manga.MangaDetailScreen
 import dev.nestorida.readex.ui.reader.ReaderLaunchArgs
 import dev.nestorida.readex.ui.reader.ReaderScreen
 import dev.nestorida.readex.ui.rules.RulesScreen
+import dev.nestorida.readex.ui.security.AppLockGuard
+import dev.nestorida.readex.ui.security.AppLockOverlay
+import dev.nestorida.readex.ui.security.BiometricAuthHelper
+import dev.nestorida.readex.ui.security.WindowPrivacyHelper
 import dev.nestorida.readex.ui.theme.ReadexColors
 import dev.nestorida.readex.ui.theme.ReadexTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Apply screen privacy before the first frame so Recents/captures never catch a cold-start flash.
+        WindowPrivacyHelper.applyScreenPrivacy(this, secure = true)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(ReadexColors.Paper.toArgb()),
             navigationBarStyle = SystemBarStyle.dark(ReadexColors.Paper.toArgb()),
@@ -66,10 +79,104 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun ReadexRoot(container: AppContainer) {
     val context = LocalContext.current
+    val activity = context as? FragmentActivity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val preferences by container.preferencesRepository.preferences.collectAsState(initial = AppPreferences())
+    val loadedPreferences by container.preferencesRepository.preferences.collectAsState(initial = null)
+    val preferences = loadedPreferences ?: AppPreferences()
+
+    var lockInitialized by remember { mutableStateOf(false) }
+    var isLocked by remember { mutableStateOf(false) }
+    var lockError by remember { mutableStateOf<String?>(null) }
+    var promptInFlight by remember { mutableStateOf(false) }
+    var lastBackgroundElapsed by remember { mutableStateOf<Long?>(null) }
+
+    fun triggerBiometricUnlock() {
+        val host = activity ?: return
+        if (promptInFlight) return
+        if (!BiometricAuthHelper.canAuthenticate(host)) {
+            // Device removed all screen locks since enabling: avoid permanent lockout.
+            isLocked = false
+            lockError = null
+            scope.launch { container.preferencesRepository.setAppLockEnabled(false) }
+            return
+        }
+        promptInFlight = true
+        lockError = null
+        BiometricAuthHelper.authenticate(
+            activity = host,
+            onSuccess = {
+                promptInFlight = false
+                isLocked = false
+                lockError = null
+            },
+            onError = { err ->
+                promptInFlight = false
+                lockError = err
+            },
+        )
+    }
+
+    LaunchedEffect(loadedPreferences) {
+        val prefs = loadedPreferences ?: return@LaunchedEffect
+        if (!lockInitialized) {
+            lockInitialized = true
+            if (prefs.appLockEnabled) {
+                isLocked = true
+                triggerBiometricUnlock()
+            }
+        } else if (!prefs.appLockEnabled && isLocked) {
+            isLocked = false
+            lockError = null
+        }
+    }
+
+    LaunchedEffect(loadedPreferences?.secureScreenEnabled, isLocked) {
+        val host = activity ?: return@LaunchedEffect
+        val prefs = loadedPreferences ?: return@LaunchedEffect
+        WindowPrivacyHelper.applyScreenPrivacy(host, secure = prefs.secureScreenEnabled || isLocked)
+    }
+
+    val latestPrefs by rememberUpdatedState(loadedPreferences)
+    val latestIsLocked by rememberUpdatedState(isLocked)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    lastBackgroundElapsed = SystemClock.elapsedRealtime()
+                }
+                Lifecycle.Event.ON_START -> {
+                    val bgAt = lastBackgroundElapsed ?: return@LifecycleEventObserver
+                    lastBackgroundElapsed = null
+                    val prefs = latestPrefs ?: return@LifecycleEventObserver
+                    if (!prefs.appLockEnabled) return@LifecycleEventObserver
+                    if (AppLockGuard.consumeSuppression()) return@LifecycleEventObserver
+                    val elapsedMs = (SystemClock.elapsedRealtime() - bgAt).coerceAtLeast(0L)
+                    val timeoutMs = prefs.lockTimeoutSeconds.toLong() * 1000L
+                    if (latestIsLocked || elapsedMs >= timeoutMs) {
+                        isLocked = true
+                        triggerBiometricUnlock()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Hold a neutral dark frame until DataStore delivers initial preferences (~5ms) so locked content never flashes.
+    if (loadedPreferences == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(ReadexColors.Paper),
+        )
+        return
+    }
+
     val identity by container.accountRepository.identity.collectAsState()
     val sessionWarning by container.accountRepository.sessionWarning.collectAsState()
     val latestProgress by container.readerRepository.observeLatestProgress().collectAsState(initial = null)
@@ -108,6 +215,15 @@ private fun ReadexRoot(container: AppContainer) {
     var activeMangaId by rememberSaveable { mutableStateOf<String?>(null) }
     var activeMangaPreview by remember { mutableStateOf<Manga?>(null) }
     var activeReader by remember { mutableStateOf<ReaderLaunchArgs?>(null) }
+
+    if (isLocked) {
+        AppLockOverlay(
+            errorMessage = lockError,
+            onRequestUnlock = { triggerBiometricUnlock() },
+            onMoveToBackground = { activity?.moveTaskToBack(true) },
+        )
+        return
+    }
 
     // Fullscreen Reader overlay
     activeReader?.let { readerArgs ->

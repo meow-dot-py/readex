@@ -86,6 +86,7 @@ import dev.nestorida.readex.ui.components.EmptyStateBox
 import dev.nestorida.readex.ui.components.ErrorBanner
 import dev.nestorida.readex.ui.components.MangaCoverImage
 import dev.nestorida.readex.ui.components.TagPill
+import dev.nestorida.readex.ui.security.AppLockGuard
 import dev.nestorida.readex.ui.theme.ReadexColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -472,6 +473,7 @@ fun MangaDetailScreen(
                                     "Choose a download folder to save .cbz files.",
                                     Toast.LENGTH_SHORT,
                                 ).show()
+                                AppLockGuard.suppressNextResumeLock()
                                 folderPicker.launch(null)
                             } else {
                                 handleEnqueueResult(res, chapter)
@@ -486,6 +488,7 @@ fun MangaDetailScreen(
                             val res = downloadRepository.resumeDownload(chapter.id)
                             if (res == EnqueueDownloadResult.NeedsFolder) {
                                 pendingChapterForFolder = chapter
+                                AppLockGuard.suppressNextResumeLock()
                                 folderPicker.launch(null)
                             } else {
                                 handleEnqueueResult(res, chapter)

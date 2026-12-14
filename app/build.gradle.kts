@@ -22,8 +22,8 @@ android {
         applicationId = "dev.nestorida.readex"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.4.0"
+        versionCode = 4
+        versionName = "0.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -88,6 +88,7 @@ dependencies {
 
     implementation(libs.datastore.preferences)
     implementation(libs.androidx.documentfile)
+    implementation(libs.androidx.biometric)
     implementation(libs.work.runtime.ktx)
 
     implementation(libs.okhttp)

@@ -25,6 +25,9 @@ import dev.nestorida.readex.domain.model.ContentRating
 import dev.nestorida.readex.domain.model.DownloadState
 import dev.nestorida.readex.domain.model.Manga
 import dev.nestorida.readex.domain.rules.CbzLocation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -248,6 +251,67 @@ class DownloadRepositoryTest {
         assertEquals(EnqueueDownloadResult.NeedsFolder, repo.enqueueManualDownload(manga, sampleChapter("ch-ok", "6")))
     }
 
+    @Test
+    fun pauseMidPageCancelsInFlightFetchAndStaysPausedUntilResumed() = runBlocking {
+        val dao = InMemoryDownloadDao()
+        val storage = TempDownloadStorage(tempFolder.root)
+        val enteredPage2 = CompletableDeferred<Unit>()
+        val releasePage2 = CompletableDeferred<Unit>()
+
+        val blockingFetcher = object : ChapterDownloadFetcher {
+            val counts = mutableMapOf<String, Int>()
+            override suspend fun getChapterManifest(chapterId: String) = ChapterManifest(
+                chapterId = chapterId,
+                pageUrls = listOf("https://img/p1.jpg", "https://img/p2.jpg", "https://img/p3.jpg"),
+            )
+
+            override suspend fun fetchPageBytes(url: String, forceReload: Boolean): ByteArray {
+                counts[url] = (counts[url] ?: 0) + 1
+                if (url == "https://img/p2.jpg" && !releasePage2.isCompleted) {
+                    enteredPage2.complete(Unit)
+                    releasePage2.await()
+                }
+                return CbzNamingAndArchiveTest.fakeJpeg(counts[url] ?: 1)
+            }
+        }
+
+        val prefs = MutableStateFlow(AppPreferences(storageFolderUri = "content://tree/test"))
+        val repo = DownloadRepository(
+            downloadDao = dao,
+            readingProgressDao = InMemoryProgressDao(),
+            libraryDao = StubLibraryDao(),
+            storage = storage,
+            fetcher = blockingFetcher,
+            preferencesFlow = prefs,
+        )
+
+        val manga = Manga(id = "m1", title = "Vagabond", coverUrl = "")
+        val ch = sampleChapter("ch-pause", "7")
+        repo.enqueueManualDownload(manga, ch)
+
+        val workerJob = async(Dispatchers.Default) { repo.processQueuedDownloads() }
+        enteredPage2.await()
+
+        // User taps Pause while page 2 is actively in-flight!
+        repo.pauseDownload("ch-pause")
+        workerJob.await()
+
+        val paused = dao.getByChapterId("ch-pause")!!
+        assertEquals(DownloadState.PAUSED.dbValue, paused.state)
+        assertEquals(1, paused.downloadedPages)
+        assertEquals(0, blockingFetcher.counts["https://img/p3.jpg"] ?: 0)
+
+        // Now resume: p1 must NOT be fetched again, and chapter completes cleanly.
+        releasePage2.complete(Unit)
+        repo.resumeDownload("ch-pause")
+        repo.processQueuedDownloads()
+
+        val done = dao.getByChapterId("ch-pause")!!
+        assertEquals(DownloadState.COMPLETED.dbValue, done.state)
+        assertEquals(1, blockingFetcher.counts["https://img/p1.jpg"])
+        assertEquals(1, blockingFetcher.counts["https://img/p3.jpg"])
+    }
+
     private fun sampleChapter(id: String, num: String) = Chapter(
         id = id,
         mangaId = "m1",
@@ -341,16 +405,16 @@ class DownloadRepositoryTest {
             rows.value = rows.value + (record.chapterId to record)
         }
 
-        override suspend fun updateProgress(
+        override suspend fun updateProgressIfDownloading(
             chapterId: String,
             downloadedPages: Int,
             pageCount: Int,
-            state: String,
-            errorMessage: String?,
             updatedAt: Long,
-        ) {
-            val cur = rows.value[chapterId] ?: return
-            upsert(cur.copy(downloadedPages = downloadedPages, pageCount = pageCount, state = state, errorMessage = errorMessage, updatedAt = updatedAt))
+        ): Int {
+            val cur = rows.value[chapterId] ?: return 0
+            if (cur.state != DownloadState.DOWNLOADING.dbValue) return 0
+            upsert(cur.copy(downloadedPages = downloadedPages, pageCount = pageCount, updatedAt = updatedAt))
+            return 1
         }
 
         override suspend fun updateState(chapterId: String, state: String, errorMessage: String?, updatedAt: Long) {

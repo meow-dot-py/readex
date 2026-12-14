@@ -1,5 +1,6 @@
 package dev.nestorida.readex.ui.rules
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -25,13 +26,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
 import dev.nestorida.readex.data.local.prefs.UserPreferencesRepository
 import dev.nestorida.readex.domain.model.AppPreferences
 import dev.nestorida.readex.domain.model.ContentRating
 import dev.nestorida.readex.domain.model.ReadingLanguage
 import dev.nestorida.readex.ui.components.EditorialCard
+import dev.nestorida.readex.ui.security.BiometricAuthHelper
 import dev.nestorida.readex.ui.theme.ReadexColors
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -42,6 +46,8 @@ fun RulesScreen(
     preferences: AppPreferences,
     preferencesRepository: UserPreferencesRepository,
 ) {
+    val context = LocalContext.current
+    val activity = context as? FragmentActivity
     val scope = rememberCoroutineScope()
 
     LazyColumn(
@@ -53,9 +59,82 @@ fun RulesScreen(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Rules", style = MaterialTheme.typography.displayLarge, color = ReadexColors.Ink)
                 Text(
-                    text = "Choose your languages, content ratings, reader defaults, and download limits.",
+                    text = "Choose your privacy lock, languages, content ratings, reader defaults, and download limits.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = ReadexColors.Muted,
+                )
+            }
+        }
+
+        item(key = "privacy") {
+            EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                Text("Privacy & security", style = MaterialTheme.typography.headlineMedium, color = ReadexColors.Ink)
+                Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    title = "App lock (fingerprint / PIN)",
+                    subtitle = "Require your fingerprint or device screen lock when opening or returning to Readex.",
+                    checked = preferences.appLockEnabled,
+                    onCheckedChange = { enable ->
+                        if (enable) {
+                            val host = activity
+                            if (host == null || !BiometricAuthHelper.canAuthenticate(context)) {
+                                Toast.makeText(
+                                    context,
+                                    "Set up a fingerprint or screen lock in Android Settings first.",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            } else {
+                                BiometricAuthHelper.authenticate(
+                                    activity = host,
+                                    title = "Enable Readex lock",
+                                    subtitle = "Confirm your fingerprint or device screen lock",
+                                    onSuccess = {
+                                        scope.launch { preferencesRepository.setAppLockEnabled(true) }
+                                    },
+                                    onError = { err ->
+                                        if (!err.isNullOrBlank()) {
+                                            Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                )
+                            }
+                        } else {
+                            scope.launch { preferencesRepository.setAppLockEnabled(false) }
+                        }
+                    },
+                )
+                if (preferences.appLockEnabled) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Lock after leaving app",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ReadexColors.Ink,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            0 to "Immediately",
+                            60 to "1 min",
+                            300 to "5 min",
+                        ).forEach { (seconds, label) ->
+                            RuleChip(
+                                label = label,
+                                selected = preferences.lockTimeoutSeconds == seconds,
+                                onClick = { scope.launch { preferencesRepository.setLockTimeoutSeconds(seconds) } },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                HorizontalDivider(color = ReadexColors.Border)
+                ToggleRow(
+                    title = "Block screenshots & recents preview",
+                    subtitle = "Prevents screenshots, screen recording, and hides Readex's thumbnail in the recent apps switcher.",
+                    checked = preferences.secureScreenEnabled,
+                    onCheckedChange = { scope.launch { preferencesRepository.setSecureScreenEnabled(it) } },
                 )
             }
         }

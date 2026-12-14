@@ -284,4 +284,7 @@ data class AppPreferences(
     val storageQuotaMb: Int = 250,
     val notificationsEnabled: Boolean = true,
     val storageFolderUri: String = "",
+    val appLockEnabled: Boolean = false,
+    val lockTimeoutSeconds: Int = 0,
+    val secureScreenEnabled: Boolean = true,
 )

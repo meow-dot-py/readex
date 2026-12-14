@@ -36,6 +36,9 @@ class UserPreferencesRepository(context: Context) {
         val STORAGE_QUOTA_MB = intPreferencesKey("storage_quota_mb")
         val NOTIFICATIONS = booleanPreferencesKey("notifications_enabled")
         val STORAGE_FOLDER_URI = stringPreferencesKey("storage_folder_uri")
+        val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+        val LOCK_TIMEOUT_SECONDS = intPreferencesKey("lock_timeout_seconds")
+        val SECURE_SCREEN_ENABLED = booleanPreferencesKey("secure_screen_enabled")
     }
 
     val preferences: Flow<AppPreferences> = dataStore.data.map { prefs ->
@@ -66,6 +69,9 @@ class UserPreferencesRepository(context: Context) {
             storageQuotaMb = (prefs[Keys.STORAGE_QUOTA_MB] ?: 250).coerceIn(50, 10_000),
             notificationsEnabled = prefs[Keys.NOTIFICATIONS] ?: true,
             storageFolderUri = prefs[Keys.STORAGE_FOLDER_URI].orEmpty(),
+            appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
+            lockTimeoutSeconds = (prefs[Keys.LOCK_TIMEOUT_SECONDS] ?: 0).coerceIn(0, 3600),
+            secureScreenEnabled = prefs[Keys.SECURE_SCREEN_ENABLED] ?: true,
         )
     }
 
@@ -129,5 +135,17 @@ class UserPreferencesRepository(context: Context) {
 
     suspend fun setStorageFolderUri(uri: String) {
         dataStore.edit { it[Keys.STORAGE_FOLDER_URI] = uri }
+    }
+
+    suspend fun setAppLockEnabled(enabled: Boolean) {
+        dataStore.edit { it[Keys.APP_LOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setLockTimeoutSeconds(seconds: Int) {
+        dataStore.edit { it[Keys.LOCK_TIMEOUT_SECONDS] = seconds.coerceIn(0, 3600) }
+    }
+
+    suspend fun setSecureScreenEnabled(enabled: Boolean) {
+        dataStore.edit { it[Keys.SECURE_SCREEN_ENABLED] = enabled }
     }
 }

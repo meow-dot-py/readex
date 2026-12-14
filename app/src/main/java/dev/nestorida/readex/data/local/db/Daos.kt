@@ -148,16 +148,14 @@ interface DownloadDao {
 
     @Query(
         "UPDATE download_record SET downloadedPages = :downloadedPages, pageCount = :pageCount, " +
-            "state = :state, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE chapterId = :chapterId",
+            "updatedAt = :updatedAt WHERE chapterId = :chapterId AND state = 'DOWNLOADING'",
     )
-    suspend fun updateProgress(
+    suspend fun updateProgressIfDownloading(
         chapterId: String,
         downloadedPages: Int,
         pageCount: Int,
-        state: String,
-        errorMessage: String?,
         updatedAt: Long,
-    )
+    ): Int
 
     @Query("UPDATE download_record SET state = :state, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE chapterId = :chapterId")
     suspend fun updateState(chapterId: String, state: String, errorMessage: String?, updatedAt: Long)

@@ -23,16 +23,22 @@ import dev.nestorida.readex.domain.rules.CbzNaming
 import dev.nestorida.readex.domain.rules.CbzPageInput
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 interface DownloadScheduler {
     fun scheduleQueue(requireUnmetered: Boolean)
@@ -81,6 +87,7 @@ class DownloadRepository(
     private val nowMillis: () -> Long = { System.currentTimeMillis() },
 ) {
     private val processMutex = Mutex()
+    private val inFlightJobs = ConcurrentHashMap<String, Job>()
 
     fun observeAllDownloads(): Flow<List<DownloadItem>> =
         downloadDao.observeAll().map { list -> list.map { it.toDomain() } }
@@ -241,6 +248,7 @@ class DownloadRepository(
                 errorMessage = "Paused by user",
                 updatedAt = nowMillis(),
             )
+            inFlightJobs[chapterId]?.cancel(CancellationException("Paused by user"))
         }
     }
 
@@ -279,6 +287,7 @@ class DownloadRepository(
 
     suspend fun cancelDownload(chapterId: String) = withContext(Dispatchers.IO) {
         downloadDao.delete(chapterId)
+        inFlightJobs[chapterId]?.cancel(CancellationException("Cancelled by user"))
         storage.deleteStaging(chapterId)
     }
 
@@ -476,142 +485,49 @@ class DownloadRepository(
             }
         }
 
-        downloadDao.updateProgress(
+        // Re-check right before starting in case the user paused/cancelled while waiting in queue.
+        val currentBeforeStart = downloadDao.getByChapterId(chapterId) ?: return false
+        if (DownloadState.fromDb(currentBeforeStart.state) != DownloadState.QUEUED) return false
+
+        downloadDao.updateState(
             chapterId = chapterId,
-            downloadedPages = initial.downloadedPages,
-            pageCount = initial.pageCount,
             state = DownloadState.DOWNLOADING.dbValue,
             errorMessage = null,
             updatedAt = nowMillis(),
         )
 
-        val stagingDir = storage.stagingDirFor(chapterId)
+        var transientFailure = false
+        val parentContext = currentCoroutineContext()
         try {
-            val manifest = fetcher.getChapterManifest(chapterId)
-            val totalPages = manifest.pageUrls.size
-            if (totalPages == 0) {
-                throw IOException("MangaDex returned zero pages for this chapter.")
-            }
-
-            val pageInputs = ArrayList<CbzPageInput>(totalPages)
-            var completedCount = 0
-
-            // Count already-staged valid pages first so UI immediately reflects resumed progress.
-            for (idx in 0 until totalPages) {
-                val stagedFile = stagedPageFile(stagingDir, idx)
-                if (CbzArchive.isValidImageFile(stagedFile)) {
-                    completedCount++
+            coroutineScope {
+                val chapterJob = launch {
+                    runChapterDownload(chapterId, prefs, quotaBytes)
+                }
+                inFlightJobs[chapterId] = chapterJob
+                try {
+                    chapterJob.join()
+                } finally {
+                    inFlightJobs.remove(chapterId, chapterJob)
                 }
             }
-            downloadDao.updateProgress(
-                chapterId = chapterId,
-                downloadedPages = completedCount,
-                pageCount = totalPages,
-                state = DownloadState.DOWNLOADING.dbValue,
-                errorMessage = null,
-                updatedAt = nowMillis(),
-            )
-
-            for (idx in 0 until totalPages) {
-                // Check if user paused or cancelled between pages.
-                val latest = downloadDao.getByChapterId(chapterId)
-                if (latest == null) {
-                    storage.deleteStaging(chapterId)
-                    return false
-                }
-                if (DownloadState.fromDb(latest.state) != DownloadState.DOWNLOADING) {
-                    return false
-                }
-
-                val targetFile = stagedPageFile(stagingDir, idx)
-                if (!CbzArchive.isValidImageFile(targetFile)) {
-                    var bytes = fetcher.fetchPageBytes(manifest.pageUrls[idx], forceReload = false)
-                    if (!CbzArchive.isValidImageBytes(bytes)) {
-                        bytes = fetcher.fetchPageBytes(manifest.pageUrls[idx], forceReload = true)
-                    }
-                    if (!CbzArchive.isValidImageBytes(bytes)) {
-                        throw IOException("Page ${idx + 1} was not a valid image.")
-                    }
-                    val tmpPage = File(stagingDir, "${targetFile.name}.tmp")
-                    tmpPage.writeBytes(bytes)
-                    if (targetFile.exists()) targetFile.delete()
-                    if (!tmpPage.renameTo(targetFile)) {
-                        tmpPage.copyTo(targetFile, overwrite = true)
-                        tmpPage.delete()
-                    }
-                    completedCount++
-                    downloadDao.updateProgress(
+        } catch (e: CancellationException) {
+            if (!parentContext.isActive) {
+                // Worker itself was stopped by Android/WorkManager: keep staging and re-queue.
+                val current = downloadDao.getByChapterId(chapterId)
+                if (current != null && DownloadState.fromDb(current.state) == DownloadState.DOWNLOADING) {
+                    downloadDao.updateState(
                         chapterId = chapterId,
-                        downloadedPages = completedCount,
-                        pageCount = totalPages,
-                        state = DownloadState.DOWNLOADING.dbValue,
+                        state = DownloadState.QUEUED.dbValue,
                         errorMessage = null,
                         updatedAt = nowMillis(),
                     )
                 }
-                pageInputs += CbzPageInput(index = idx, file = targetFile, sourceHint = manifest.pageUrls[idx])
+                throw e
             }
-
-            // Re-check pause/cancel before packing & publishing.
-            val beforePublish = downloadDao.getByChapterId(chapterId)
-            if (beforePublish == null) {
+            // Otherwise, this was an explicit user pause or cancel — DB state is already PAUSED or deleted.
+            if (downloadDao.getByChapterId(chapterId) == null) {
                 storage.deleteStaging(chapterId)
-                return false
             }
-            if (DownloadState.fromDb(beforePublish.state) != DownloadState.DOWNLOADING) {
-                return false
-            }
-
-            val cbzFile = File(stagingDir, "chapter.cbz.part")
-            val built = CbzArchive.buildAndVerify(pages = pageInputs, targetFile = cbzFile)
-
-            // Final quota gate for automatic downloads before writing to SAF.
-            if (beforePublish.isAutomatic) {
-                val usedBytes = downloadDao.getTotalCompletedBytes()
-                if (usedBytes + built.sizeBytes > quotaBytes) {
-                    downloadDao.updateState(
-                        chapterId = chapterId,
-                        state = DownloadState.PAUSED_QUOTA.dbValue,
-                        errorMessage = quotaMessage(usedBytes, prefs.storageQuotaMb),
-                        updatedAt = nowMillis(),
-                    )
-                    return false
-                }
-            }
-
-            val location = locationFromRelativePath(beforePublish.relativePath)
-            val published = storage.publishCbz(
-                treeUriString = prefs.storageFolderUri,
-                location = location,
-                localCbzFile = built.archiveFile,
-            )
-
-            downloadDao.upsert(
-                beforePublish.copy(
-                    relativePath = published.relativePath,
-                    documentUri = published.documentUri,
-                    sizeBytes = published.sizeBytes,
-                    pageCount = built.pageCount,
-                    downloadedPages = built.pageCount,
-                    state = DownloadState.COMPLETED.dbValue,
-                    errorMessage = null,
-                    updatedAt = nowMillis(),
-                ),
-            )
-            storage.deleteStaging(chapterId)
-            return false
-        } catch (e: CancellationException) {
-            // Keep staged pages for seamless resume; reset DOWNLOADING -> QUEUED if still active.
-            val current = downloadDao.getByChapterId(chapterId)
-            if (current != null && DownloadState.fromDb(current.state) == DownloadState.DOWNLOADING) {
-                downloadDao.updateState(
-                    chapterId = chapterId,
-                    state = DownloadState.QUEUED.dbValue,
-                    errorMessage = null,
-                    updatedAt = nowMillis(),
-                )
-            }
-            throw e
         } catch (e: FolderAccessException) {
             downloadDao.updateState(
                 chapterId = chapterId,
@@ -619,16 +535,133 @@ class DownloadRepository(
                 errorMessage = e.message ?: "Folder permission lost. Choose folder again.",
                 updatedAt = nowMillis(),
             )
-            return false
         } catch (e: IOException) {
-            downloadDao.updateState(
-                chapterId = chapterId,
-                state = DownloadState.FAILED.dbValue,
-                errorMessage = e.message ?: "Download failed. Tap retry to continue.",
-                updatedAt = nowMillis(),
-            )
-            return true
+            val latest = downloadDao.getByChapterId(chapterId)
+            if (latest != null && DownloadState.fromDb(latest.state) == DownloadState.DOWNLOADING) {
+                downloadDao.updateState(
+                    chapterId = chapterId,
+                    state = DownloadState.FAILED.dbValue,
+                    errorMessage = e.message ?: "Download failed. Tap retry to continue.",
+                    updatedAt = nowMillis(),
+                )
+                transientFailure = true
+            }
         }
+        return transientFailure
+    }
+
+    private suspend fun runChapterDownload(
+        chapterId: String,
+        prefs: AppPreferences,
+        quotaBytes: Long,
+    ) {
+        val stagingDir = storage.stagingDirFor(chapterId)
+        val manifest = fetcher.getChapterManifest(chapterId)
+        val totalPages = manifest.pageUrls.size
+        if (totalPages == 0) {
+            throw IOException("MangaDex returned zero pages for this chapter.")
+        }
+
+        val pageInputs = ArrayList<CbzPageInput>(totalPages)
+        var completedCount = 0
+
+        // Count already-staged valid pages first so UI immediately reflects resumed progress.
+        for (idx in 0 until totalPages) {
+            val stagedFile = stagedPageFile(stagingDir, idx)
+            if (CbzArchive.isValidImageFile(stagedFile)) {
+                completedCount++
+            }
+        }
+        if (downloadDao.updateProgressIfDownloading(chapterId, completedCount, totalPages, nowMillis()) == 0) {
+            return
+        }
+
+        for (idx in 0 until totalPages) {
+            val latest = downloadDao.getByChapterId(chapterId)
+            if (latest == null) {
+                storage.deleteStaging(chapterId)
+                return
+            }
+            if (DownloadState.fromDb(latest.state) != DownloadState.DOWNLOADING) {
+                return
+            }
+
+            val targetFile = stagedPageFile(stagingDir, idx)
+            if (!CbzArchive.isValidImageFile(targetFile)) {
+                var bytes = fetcher.fetchPageBytes(manifest.pageUrls[idx], forceReload = false)
+                if (!CbzArchive.isValidImageBytes(bytes)) {
+                    bytes = fetcher.fetchPageBytes(manifest.pageUrls[idx], forceReload = true)
+                }
+                if (!CbzArchive.isValidImageBytes(bytes)) {
+                    throw IOException("Page ${idx + 1} was not a valid image.")
+                }
+                val tmpPage = File(stagingDir, "${targetFile.name}.tmp")
+                tmpPage.writeBytes(bytes)
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmpPage.renameTo(targetFile)) {
+                    tmpPage.copyTo(targetFile, overwrite = true)
+                    tmpPage.delete()
+                }
+                completedCount++
+                // Guarded update: never overwrites PAUSED/deleted back to DOWNLOADING!
+                if (downloadDao.updateProgressIfDownloading(chapterId, completedCount, totalPages, nowMillis()) == 0) {
+                    return
+                }
+            }
+            pageInputs += CbzPageInput(index = idx, file = targetFile, sourceHint = manifest.pageUrls[idx])
+        }
+
+        val beforePublish = downloadDao.getByChapterId(chapterId)
+        if (beforePublish == null) {
+            storage.deleteStaging(chapterId)
+            return
+        }
+        if (DownloadState.fromDb(beforePublish.state) != DownloadState.DOWNLOADING) {
+            return
+        }
+
+        val cbzFile = File(stagingDir, "chapter.cbz.part")
+        val built = CbzArchive.buildAndVerify(pages = pageInputs, targetFile = cbzFile)
+
+        if (beforePublish.isAutomatic) {
+            val usedBytes = downloadDao.getTotalCompletedBytes()
+            if (usedBytes + built.sizeBytes > quotaBytes) {
+                downloadDao.updateState(
+                    chapterId = chapterId,
+                    state = DownloadState.PAUSED_QUOTA.dbValue,
+                    errorMessage = quotaMessage(usedBytes, prefs.storageQuotaMb),
+                    updatedAt = nowMillis(),
+                )
+                return
+            }
+        }
+
+        // Final check before writing to SAF so a last-second pause doesn't publish.
+        val stillDownloading = downloadDao.getByChapterId(chapterId)
+        if (stillDownloading == null || DownloadState.fromDb(stillDownloading.state) != DownloadState.DOWNLOADING) {
+            return
+        }
+
+        val location = locationFromRelativePath(stillDownloading.relativePath)
+        val published = storage.publishCbz(
+            treeUriString = prefs.storageFolderUri,
+            location = location,
+            localCbzFile = built.archiveFile,
+        )
+
+        downloadDao.upsert(
+            stillDownloading.copy(
+                relativePath = published.relativePath,
+                documentUri = published.documentUri,
+                sizeBytes = published.sizeBytes,
+                pageCount = built.pageCount,
+                downloadedPages = built.pageCount,
+                state = DownloadState.COMPLETED.dbValue,
+                errorMessage = null,
+                updatedAt = nowMillis(),
+            ),
+        )
+        storage.deleteStaging(chapterId)
     }
 
     private suspend fun resolveLocation(mangaTitle: String, chapter: Chapter): CbzLocation {

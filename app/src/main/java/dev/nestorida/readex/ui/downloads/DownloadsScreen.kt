@@ -66,6 +66,7 @@ import dev.nestorida.readex.domain.model.DownloadState
 import dev.nestorida.readex.domain.model.ReadingLanguage
 import dev.nestorida.readex.ui.components.EditorialCard
 import dev.nestorida.readex.ui.components.EmptyStateBox
+import dev.nestorida.readex.ui.security.AppLockGuard
 import dev.nestorida.readex.ui.theme.ReadexColors
 import kotlinx.coroutines.launch
 
@@ -219,7 +220,10 @@ fun DownloadsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OutlinedButton(
-                        onClick = { folderPicker.launch(null) },
+                        onClick = {
+                            AppLockGuard.suppressNextResumeLock()
+                            folderPicker.launch(null)
+                        },
                         shape = RoundedCornerShape(9.dp),
                         border = BorderStroke(1.dp, ReadexColors.Border),
                     ) {
@@ -283,7 +287,10 @@ fun DownloadsScreen(
                     onResume = {
                         scope.launch {
                             when (val res = downloadRepository.resumeDownload(item.chapterId)) {
-                                EnqueueDownloadResult.NeedsFolder -> folderPicker.launch(null)
+                                EnqueueDownloadResult.NeedsFolder -> {
+                                    AppLockGuard.suppressNextResumeLock()
+                                    folderPicker.launch(null)
+                                }
                                 is EnqueueDownloadResult.Queued -> {
                                     if (res.overQuotaWarning) {
                                         Toast.makeText(
@@ -300,7 +307,10 @@ fun DownloadsScreen(
                             }
                         }
                     },
-                    onPickFolder = { folderPicker.launch(null) },
+                    onPickFolder = {
+                        AppLockGuard.suppressNextResumeLock()
+                        folderPicker.launch(null)
+                    },
                     onCancel = { scope.launch { downloadRepository.cancelDownload(item.chapterId) } },
                 )
             }
