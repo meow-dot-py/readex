@@ -3,6 +3,8 @@ package dev.nestorida.readex.ui.manga
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,8 +33,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.PauseCircleOutline
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -62,10 +69,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.nestorida.readex.data.local.prefs.UserPreferencesRepository
 import dev.nestorida.readex.data.repository.AccountRepository
 import dev.nestorida.readex.data.repository.CatalogRepository
+import dev.nestorida.readex.data.repository.DownloadRepository
+import dev.nestorida.readex.data.repository.EnqueueDownloadResult
 import dev.nestorida.readex.domain.model.AppPreferences
 import dev.nestorida.readex.domain.model.Chapter
+import dev.nestorida.readex.domain.model.DownloadItem
+import dev.nestorida.readex.domain.model.DownloadState
 import dev.nestorida.readex.domain.model.Manga
 import dev.nestorida.readex.domain.model.ReadingLanguage
 import dev.nestorida.readex.domain.model.ReadingStatus
@@ -85,8 +97,10 @@ fun MangaDetailScreen(
     initialManga: Manga?,
     identity: UserIdentity?,
     preferences: AppPreferences,
+    preferencesRepository: UserPreferencesRepository,
     catalogRepository: CatalogRepository,
     accountRepository: AccountRepository,
+    downloadRepository: DownloadRepository,
     onBack: () -> Unit,
     onOpenChapter: (manga: Manga, chapter: Chapter, allLoadedChapters: List<Chapter>) -> Unit,
 ) {
@@ -111,6 +125,58 @@ fun MangaDetailScreen(
     val readMarkers by accountRepository
         .observeReadMarkers(identity?.id, mangaId)
         .collectAsState(initial = emptySet())
+    val localFinishedIds by downloadRepository
+        .observeFinishedChaptersForManga(mangaId)
+        .collectAsState(initial = emptySet())
+    val downloadsByChapter by downloadRepository
+        .observeDownloadsForManga(mangaId)
+        .collectAsState(initial = emptyMap())
+
+    var pendingChapterForFolder by remember(mangaId) { mutableStateOf<Chapter?>(null) }
+
+    fun handleEnqueueResult(result: EnqueueDownloadResult, chapter: Chapter) {
+        when (result) {
+            is EnqueueDownloadResult.Queued -> {
+                val msg = if (result.overQuotaWarning) {
+                    "Over storage limit — downloading ${chapter.shortNumber} anyway."
+                } else {
+                    "Queued ${chapter.shortNumber} for download."
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+            EnqueueDownloadResult.AlreadyCompleted -> {
+                Toast.makeText(context, "${chapter.shortNumber} is already saved offline.", Toast.LENGTH_SHORT).show()
+            }
+            EnqueueDownloadResult.AlreadyQueued -> {
+                Toast.makeText(context, "${chapter.shortNumber} is already in the download queue.", Toast.LENGTH_SHORT).show()
+            }
+            EnqueueDownloadResult.NeedsFolder -> Unit
+            is EnqueueDownloadResult.Blocked -> {
+                Toast.makeText(context, result.reason, Toast.LENGTH_SHORT).show()
+            }
+            EnqueueDownloadResult.SkippedTombstoned -> Unit
+        }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        val chapterToQueue = pendingChapterForFolder
+        pendingChapterForFolder = null
+        if (uri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, flags) }
+            scope.launch {
+                preferencesRepository.setStorageFolderUri(uri.toString())
+                downloadRepository.onFolderPermissionUpdated()
+                if (chapterToQueue != null) {
+                    val currentManga = manga ?: Manga(id = mangaId, title = "Series", coverUrl = "")
+                    val res = downloadRepository.enqueueManualDownload(currentManga, chapterToQueue)
+                    handleEnqueueResult(res, chapterToQueue)
+                }
+            }
+        }
+    }
 
     LaunchedEffect(mangaId, retryTick) {
         if (manga == null) {
@@ -365,11 +431,13 @@ fun MangaDetailScreen(
             }
 
             itemsIndexed(chapters, key = { _, c -> c.id }) { _, chapter ->
-                val isRead = chapter.id in readMarkers
+                val isRead = (chapter.id in readMarkers) || (chapter.id in localFinishedIds)
+                val downloadItem = downloadsByChapter[chapter.id]
                 ChapterRow(
                     chapter = chapter,
                     isRead = isRead,
                     showReadToggle = identity != null,
+                    downloadItem = downloadItem,
                     onOpen = {
                         if (chapter.isExternal) {
                             val uri = Uri.parse(chapter.externalUrl)
@@ -391,6 +459,46 @@ fun MangaDetailScreen(
                                     accountRepository.setChapterRead(identity.id, mangaId, chapter.id, !isRead)
                                 }
                             }
+                        }
+                    },
+                    onStartDownload = {
+                        val currentManga = manga ?: Manga(id = mangaId, title = "Series", coverUrl = "")
+                        scope.launch {
+                            val res = downloadRepository.enqueueManualDownload(currentManga, chapter)
+                            if (res == EnqueueDownloadResult.NeedsFolder) {
+                                pendingChapterForFolder = chapter
+                                Toast.makeText(
+                                    context,
+                                    "Choose a download folder to save .cbz files.",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                folderPicker.launch(null)
+                            } else {
+                                handleEnqueueResult(res, chapter)
+                            }
+                        }
+                    },
+                    onPauseDownload = {
+                        scope.launch { downloadRepository.pauseDownload(chapter.id) }
+                    },
+                    onResumeDownload = {
+                        scope.launch {
+                            val res = downloadRepository.resumeDownload(chapter.id)
+                            if (res == EnqueueDownloadResult.NeedsFolder) {
+                                pendingChapterForFolder = chapter
+                                folderPicker.launch(null)
+                            } else {
+                                handleEnqueueResult(res, chapter)
+                            }
+                        }
+                    },
+                    onCancelDownload = {
+                        scope.launch { downloadRepository.cancelDownload(chapter.id) }
+                    },
+                    onDeleteDownload = {
+                        scope.launch {
+                            downloadRepository.deleteDownload(chapter.id, recordTombstone = true)
+                            Toast.makeText(context, "Deleted offline ${chapter.shortNumber}.", Toast.LENGTH_SHORT).show()
                         }
                     },
                 )
@@ -476,8 +584,14 @@ private fun ChapterRow(
     chapter: Chapter,
     isRead: Boolean,
     showReadToggle: Boolean,
+    downloadItem: DownloadItem?,
     onOpen: () -> Unit,
     onToggleRead: () -> Unit,
+    onStartDownload: () -> Unit,
+    onPauseDownload: () -> Unit,
+    onResumeDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onDeleteDownload: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -485,21 +599,36 @@ private fun ChapterRow(
             .clickable(onClick = onOpen)
             .padding(vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
-                text = chapter.displayLabel,
-                style = MaterialTheme.typography.titleMedium,
-                color = if (isRead) ReadexColors.Muted else ReadexColors.Ink,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = chapter.displayLabel,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (isRead) ReadexColors.Muted else ReadexColors.Ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (!showReadToggle && isRead) {
+                    Icon(
+                        imageVector = Icons.Outlined.CheckCircle,
+                        contentDescription = "Finished",
+                        tint = ReadexColors.StatusCompletedText,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
             val dateText = remember(chapter.publishedAt) { chapter.formattedDate() }
             val meta = listOfNotNull(
                 ReadingLanguage.shortLabelFor(chapter.languageCode),
                 chapter.scanlationGroup,
                 chapter.pagesCount.takeIf { it > 0 && !chapter.isExternal }?.let { "${it}p" },
+                if (downloadItem?.state == DownloadState.COMPLETED) "Offline" else null,
                 if (chapter.isExternal) "External" else null,
             ).joinToString(" · ")
             Row(
@@ -532,6 +661,16 @@ private fun ChapterRow(
                 tint = ReadexColors.AccentSoft,
                 modifier = Modifier.size(19.dp),
             )
+        } else {
+            ChapterDownloadAction(
+                downloadItem = downloadItem,
+                onStart = onStartDownload,
+                onOpen = onOpen,
+                onPause = onPauseDownload,
+                onResume = onResumeDownload,
+                onCancel = onCancelDownload,
+                onDelete = onDeleteDownload,
+            )
         }
         if (showReadToggle) {
             IconButton(onClick = onToggleRead) {
@@ -540,6 +679,147 @@ private fun ChapterRow(
                     contentDescription = if (isRead) "Mark unread" else "Mark read",
                     tint = if (isRead) ReadexColors.StatusCompletedText else ReadexColors.Muted,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChapterDownloadAction(
+    downloadItem: DownloadItem?,
+    onStart: () -> Unit,
+    onOpen: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+
+    Box {
+        when (downloadItem?.state) {
+            null -> {
+                IconButton(onClick = onStart) {
+                    Icon(
+                        imageVector = Icons.Outlined.Download,
+                        contentDescription = "Download chapter",
+                        tint = ReadexColors.Muted,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+            }
+            DownloadState.QUEUED, DownloadState.DOWNLOADING -> {
+                IconButton(onClick = { menuOpen = true }) {
+                    if (downloadItem.state == DownloadState.DOWNLOADING && downloadItem.pageCount > 0) {
+                        CircularProgressIndicator(
+                            progress = { downloadItem.progressFraction },
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.4.dp,
+                            color = ReadexColors.Accent,
+                            trackColor = ReadexColors.Border,
+                        )
+                    } else {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.4.dp,
+                            color = ReadexColors.Accent,
+                        )
+                    }
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Pause download") },
+                        onClick = {
+                            menuOpen = false
+                            onPause()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Cancel download", color = ReadexColors.Danger) },
+                        onClick = {
+                            menuOpen = false
+                            onCancel()
+                        },
+                    )
+                }
+            }
+            DownloadState.PAUSED, DownloadState.PAUSED_QUOTA, DownloadState.PAUSED_FOLDER -> {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(
+                        imageVector = Icons.Rounded.PauseCircleOutline,
+                        contentDescription = "Paused download",
+                        tint = ReadexColors.WarnText,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Resume download") },
+                        onClick = {
+                            menuOpen = false
+                            onResume()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Cancel download", color = ReadexColors.Danger) },
+                        onClick = {
+                            menuOpen = false
+                            onCancel()
+                        },
+                    )
+                }
+            }
+            DownloadState.FAILED -> {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = "Download failed",
+                        tint = ReadexColors.Danger,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Retry download") },
+                        onClick = {
+                            menuOpen = false
+                            onResume()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Cancel download", color = ReadexColors.Danger) },
+                        onClick = {
+                            menuOpen = false
+                            onCancel()
+                        },
+                    )
+                }
+            }
+            DownloadState.COMPLETED -> {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(
+                        imageVector = Icons.Rounded.DownloadDone,
+                        contentDescription = "Saved offline",
+                        tint = ReadexColors.StatusCompletedText,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Read offline") },
+                        onClick = {
+                            menuOpen = false
+                            onOpen()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete offline file", color = ReadexColors.Danger) },
+                        onClick = {
+                            menuOpen = false
+                            onDelete()
+                        },
+                    )
+                }
             }
         }
     }

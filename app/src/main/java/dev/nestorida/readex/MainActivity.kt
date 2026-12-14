@@ -26,6 +26,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import dev.nestorida.readex.domain.model.AppPreferences
+import dev.nestorida.readex.domain.model.Chapter
+import dev.nestorida.readex.domain.model.DownloadState
 import dev.nestorida.readex.domain.model.LibrarySnapshot
 import dev.nestorida.readex.domain.model.Manga
 import dev.nestorida.readex.ui.account.AccountDialog
@@ -71,8 +73,11 @@ private fun ReadexRoot(container: AppContainer) {
     val identity by container.accountRepository.identity.collectAsState()
     val sessionWarning by container.accountRepository.sessionWarning.collectAsState()
     val latestProgress by container.readerRepository.observeLatestProgress().collectAsState(initial = null)
-    val downloadedBytes by container.database.downloadDao().observeTotalBytes().collectAsState(initial = 0L)
-    val downloadRecords by container.database.downloadDao().observeAll().collectAsState(initial = emptyList())
+    val downloadedBytes by container.downloadRepository.observeCompletedBytes().collectAsState(initial = 0L)
+    val downloadItems by container.downloadRepository.observeAllDownloads().collectAsState(initial = emptyList())
+    val readChapterIds by remember(identity?.id) {
+        container.downloadRepository.observeReadChapterIds(identity?.id)
+    }.collectAsState(initial = emptySet())
 
     val library by remember(identity?.id) {
         container.accountRepository.observeLibrary(identity?.id)
@@ -80,6 +85,7 @@ private fun ReadexRoot(container: AppContainer) {
 
     LaunchedEffect(Unit) {
         container.accountRepository.initialize()
+        container.downloadRepository.reconcileStorage()
     }
 
     LaunchedEffect(identity?.id) {
@@ -136,6 +142,8 @@ private fun ReadexRoot(container: AppContainer) {
                             Toast.makeText(context, "Saved offline; will sync when online.", Toast.LENGTH_SHORT).show()
                         }
                     }
+                } else {
+                    Toast.makeText(context, "Chapter marked as finished.", Toast.LENGTH_SHORT).show()
                 }
                 activeReader = null
             },
@@ -155,8 +163,10 @@ private fun ReadexRoot(container: AppContainer) {
             initialManga = activeMangaPreview,
             identity = identity,
             preferences = preferences,
+            preferencesRepository = container.preferencesRepository,
             catalogRepository = container.catalogRepository,
             accountRepository = container.accountRepository,
+            downloadRepository = container.downloadRepository,
             onBack = {
                 activeMangaId = null
                 activeMangaPreview = null
@@ -211,7 +221,7 @@ private fun ReadexRoot(container: AppContainer) {
                     latestProgress = latestProgress,
                     library = library,
                     downloadedBytes = downloadedBytes,
-                    downloadedCount = downloadRecords.count { it.state == "COMPLETED" },
+                    downloadedCount = downloadItems.count { it.state == DownloadState.COMPLETED },
                     catalogRepository = container.catalogRepository,
                     onSearchCatalog = { query ->
                         exploreInitialQuery = query
@@ -267,8 +277,40 @@ private fun ReadexRoot(container: AppContainer) {
                 MainTab.DOWNLOADS -> DownloadsScreen(
                     preferences = preferences,
                     preferencesRepository = container.preferencesRepository,
+                    downloadRepository = container.downloadRepository,
+                    downloads = downloadItems,
+                    readChapterIds = readChapterIds,
+                    ownerId = identity?.id,
                     downloadedBytes = downloadedBytes,
-                    downloadedCount = downloadRecords.count { it.state == "COMPLETED" },
+                    onOpenDownloadedChapter = { item ->
+                        val offlineSiblings = downloadItems
+                            .filter { it.mangaId == item.mangaId && it.state == DownloadState.COMPLETED }
+                            .sortedByDescending { it.chapterNumber?.toDoubleOrNull() ?: -1.0 }
+                            .map { dl ->
+                                Chapter(
+                                    id = dl.chapterId,
+                                    mangaId = dl.mangaId,
+                                    volume = dl.volume,
+                                    chapter = dl.chapterNumber,
+                                    title = null,
+                                    languageCode = dl.languageCode,
+                                    scanlationGroup = dl.scanlationGroup,
+                                    externalUrl = null,
+                                    pagesCount = dl.pageCount,
+                                    publishedAt = null,
+                                )
+                            }
+                        activeReader = ReaderLaunchArgs(
+                            chapterId = item.chapterId,
+                            mangaId = item.mangaId,
+                            mangaTitle = item.mangaTitle,
+                            coverUrl = item.coverUrl,
+                            chapterLabel = item.chapterLabel,
+                            languageCode = item.languageCode,
+                            scanlationGroup = item.scanlationGroup,
+                            siblingChapters = offlineSiblings,
+                        )
+                    },
                     onNavigateRules = { currentTabName = MainTab.RULES.name },
                 )
 

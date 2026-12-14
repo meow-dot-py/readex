@@ -12,6 +12,7 @@ import dev.nestorida.readex.data.local.security.SessionStore
 import dev.nestorida.readex.data.local.security.StoredOAuthSession
 import dev.nestorida.readex.data.local.security.VaultReadResult
 import dev.nestorida.readex.data.remote.MangaDexGateway
+import dev.nestorida.readex.data.remote.OAuthErrorMapper
 import dev.nestorida.readex.data.remote.OAuthTokenException
 import dev.nestorida.readex.data.remote.RemoteApiException
 import dev.nestorida.readex.data.remote.SessionExpiredException
@@ -119,7 +120,7 @@ class AccountRepository(
             val me = try {
                 gateway.getMe(token.accessToken)
             } catch (e: RemoteApiException) {
-                throw IOException("MangaDex issued the token, but fetching your profile failed (HTTP ${e.statusCode}).")
+                throw OAuthErrorMapper.mapProfileFetchFailure(e)
             } catch (e: IOException) {
                 throw friendlyNetworkError(e)
             } catch (e: SerializationException) {

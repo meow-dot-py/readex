@@ -174,7 +174,55 @@ fun formatIsoChapterDate(
 data class ChapterManifest(
     val chapterId: String,
     val pageUrls: List<String>,
+    val isLocalOffline: Boolean = false,
 )
+
+enum class DownloadState(val dbValue: String) {
+    QUEUED("QUEUED"),
+    DOWNLOADING("DOWNLOADING"),
+    COMPLETED("COMPLETED"),
+    PAUSED("PAUSED"),
+    PAUSED_QUOTA("PAUSED_QUOTA"),
+    PAUSED_FOLDER("PAUSED_FOLDER"),
+    FAILED("FAILED");
+
+    val isTerminalComplete: Boolean get() = this == COMPLETED
+    val isInFlight: Boolean get() = this == QUEUED || this == DOWNLOADING
+    val isPausedOrFailed: Boolean get() = this == PAUSED || this == PAUSED_QUOTA || this == PAUSED_FOLDER || this == FAILED
+
+    companion object {
+        fun fromDb(raw: String?): DownloadState =
+            entries.firstOrNull { it.dbValue == raw } ?: FAILED
+    }
+}
+
+data class DownloadItem(
+    val chapterId: String,
+    val mangaId: String,
+    val mangaTitle: String,
+    val coverUrl: String,
+    val chapterLabel: String,
+    val volume: String?,
+    val chapterNumber: String?,
+    val languageCode: String,
+    val scanlationGroup: String,
+    val relativePath: String,
+    val documentUri: String?,
+    val sizeBytes: Long,
+    val pageCount: Int,
+    val downloadedPages: Int,
+    val state: DownloadState,
+    val errorMessage: String?,
+    val isAutomatic: Boolean,
+    val updatedAt: Long,
+) {
+    val progressFraction: Float
+        get() = when {
+            state == DownloadState.COMPLETED -> 1f
+            pageCount <= 0 -> 0f
+            else -> (downloadedPages.toFloat() / pageCount.toFloat()).coerceIn(0f, 1f)
+        }
+}
 
 data class ReadingProgress(
     val chapterId: String,

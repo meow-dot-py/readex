@@ -1,5 +1,6 @@
 package dev.nestorida.readex.data.local.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -105,8 +106,15 @@ data class DownloadRecordEntity(
     val documentUri: String?,
     val sizeBytes: Long,
     val pageCount: Int,
-    val state: String, // QUEUED, DOWNLOADING, COMPLETED, PAUSED, FAILED
+    val state: String, // QUEUED, DOWNLOADING, COMPLETED, PAUSED, PAUSED_QUOTA, PAUSED_FOLDER, FAILED
     val updatedAt: Long,
+    @ColumnInfo(defaultValue = "0") val downloadedPages: Int = 0,
+    val errorMessage: String? = null,
+    @ColumnInfo(defaultValue = "") val scanlationGroup: String = "",
+    @ColumnInfo(defaultValue = "") val coverUrl: String = "",
+    val volume: String? = null,
+    val chapterNumber: String? = null,
+    @ColumnInfo(defaultValue = "0") val isAutomatic: Boolean = false,
 )
 
 @Entity(

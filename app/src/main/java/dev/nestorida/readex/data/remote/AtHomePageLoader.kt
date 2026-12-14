@@ -97,6 +97,48 @@ class AtHomePageLoader(
 
     fun knownAspectRatio(url: String): Float? = ratioCache.get(stableKey(url))
 
+    /**
+     * Fetches raw page bytes (using local disk cache when present, otherwise downloading via
+     * MangaDex@Home with concurrency gating and mandatory telemetry reporting).
+     */
+    suspend fun fetchPageBytes(url: String, forceReload: Boolean = false): ByteArray = withContext(Dispatchers.IO) {
+        val key = stableKey(url)
+        val lock = keyLocks[(key.hashCode() and Int.MAX_VALUE) % keyLocks.size]
+        lock.withLock {
+            val file = diskFileFor(key)
+            if (!forceReload && file.exists() && file.length() > 0L) {
+                file.setLastModified(System.currentTimeMillis())
+                file.readBytes()
+            } else {
+                gate.withPermit {
+                    val downloaded = downloadAndReport(url)
+                    writeDiskCache(file, downloaded)
+                    downloaded
+                }
+            }
+        }
+    }
+
+    /**
+     * Decodes a local image file (e.g., extracted from an offline `.cbz`) through the same
+     * bounded downsampler and 32 MiB RAM LRU cache as online pages.
+     */
+    suspend fun loadLocalFile(cacheKey: String, file: File): DecodedPage = withContext(Dispatchers.IO) {
+        val key = stableKey(cacheKey)
+        bitmapCache.get(key)?.let { return@withContext it }
+        val lock = keyLocks[(key.hashCode() and Int.MAX_VALUE) % keyLocks.size]
+        lock.withLock {
+            bitmapCache.get(key)?.let { return@withContext it }
+            if (!file.isFile || file.length() <= 0L) {
+                throw IOException("Offline page file is missing.")
+            }
+            val decoded = decodeBitmap(file.readBytes())
+            ratioCache.put(key, decoded.aspectRatio)
+            bitmapCache.put(key, decoded)
+            decoded
+        }
+    }
+
     suspend fun loadPage(url: String, forceReload: Boolean = false): DecodedPage = withContext(Dispatchers.IO) {
         val key = stableKey(url)
         if (!forceReload) {

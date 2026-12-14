@@ -8,6 +8,7 @@ import java.io.IOException
 class RemoteApiException(
     val statusCode: Int,
     val retryAfterSeconds: Long? = null,
+    val apiDetail: String? = null,
     message: String = defaultMessage(statusCode, retryAfterSeconds),
 ) : IOException(message) {
     companion object {
@@ -48,8 +49,39 @@ private data class OAuthErrorBody(
     @SerialName("error_description") val errorDescription: String = "",
 )
 
+@Serializable
+private data class MangaDexErrorEnvelope(
+    val errors: List<MangaDexErrorEntry> = emptyList(),
+)
+
+@Serializable
+private data class MangaDexErrorEntry(
+    val title: String = "",
+    val detail: String = "",
+)
+
 object OAuthErrorMapper {
     private val json = Json { ignoreUnknownKeys = true }
+
+    fun extractApiDetail(rawBody: String): String? {
+        if (rawBody.isBlank()) return null
+        val parsed = runCatching { json.decodeFromString<MangaDexErrorEnvelope>(rawBody.take(4096)) }.getOrNull()
+        val first = parsed?.errors?.firstOrNull() ?: return null
+        val raw = first.detail.ifBlank { first.title }.trim()
+        if (raw.isBlank()) return null
+        return raw.replace(Regex("\\s+"), " ").take(120)
+    }
+
+    fun mapProfileFetchFailure(e: RemoteApiException): IOException {
+        if (e.statusCode == 400 && e.apiDetail?.contains("Invalid token sub format", ignoreCase = true) == true) {
+            return IOException(
+                "MangaDex issued a token missing its user ID (HTTP 400 · Invalid token sub format). " +
+                    "This is a MangaDex-side issue with the personal client, not your password. " +
+                    "Check or recreate your personal client in mangadex.org/settings.",
+            )
+        }
+        return IOException("MangaDex issued the token, but fetching your profile failed (HTTP ${e.statusCode}).")
+    }
 
     fun mapTokenFailure(status: Int, rawBody: String, refreshing: Boolean): OAuthTokenException {
         if (status == 429) {

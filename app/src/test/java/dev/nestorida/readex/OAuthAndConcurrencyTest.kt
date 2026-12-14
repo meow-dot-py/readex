@@ -3,6 +3,7 @@ package dev.nestorida.readex
 import dev.nestorida.readex.data.remote.ApiRateLimiter
 import dev.nestorida.readex.data.remote.DynamicConcurrencyGate
 import dev.nestorida.readex.data.remote.OAuthErrorMapper
+import dev.nestorida.readex.data.remote.RemoteApiException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -70,6 +71,25 @@ class OAuthAndConcurrencyTest {
         assertFalse(
             OAuthErrorMapper.mapTokenFailure(503, """{"error":"temporarily_unavailable"}""", true).isSessionDead,
         )
+    }
+
+    @Test
+    fun profileFetchFailureExplainsMissingTokenSubClaim() {
+        val rawBody = """{"result":"error","errors":[{"id":"66ea0c0a","status":400,"title":"bad_request_http_exception","detail":"Invalid token sub format","context":null}]}"""
+        val detail = OAuthErrorMapper.extractApiDetail(rawBody)
+        assertEquals("Invalid token sub format", detail)
+
+        val mapped = OAuthErrorMapper.mapProfileFetchFailure(
+            RemoteApiException(statusCode = 400, apiDetail = detail),
+        ).message.orEmpty()
+        assertTrue(mapped.contains("Invalid token sub format"))
+        assertTrue(mapped.contains("not your password", ignoreCase = true))
+
+        val generic = OAuthErrorMapper.mapProfileFetchFailure(
+            RemoteApiException(statusCode = 500, apiDetail = null),
+        ).message.orEmpty()
+        assertTrue(generic.contains("HTTP 500"))
+        assertEquals(null, OAuthErrorMapper.extractApiDetail("<html>502 Bad Gateway</html>"))
     }
 
     @Test

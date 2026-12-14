@@ -11,12 +11,17 @@ import coil3.request.crossfade
 import dev.nestorida.readex.data.local.db.ReadexDatabase
 import dev.nestorida.readex.data.local.prefs.UserPreferencesRepository
 import dev.nestorida.readex.data.local.security.KeystoreSessionVault
+import dev.nestorida.readex.data.local.storage.DownloadStorage
+import dev.nestorida.readex.data.local.storage.SafDownloadStorage
 import dev.nestorida.readex.data.remote.ApiRateLimiter
 import dev.nestorida.readex.data.remote.AtHomePageLoader
 import dev.nestorida.readex.data.remote.MangaDexApi
 import dev.nestorida.readex.data.repository.AccountRepository
 import dev.nestorida.readex.data.repository.CatalogRepository
+import dev.nestorida.readex.data.repository.DownloadRepository
+import dev.nestorida.readex.data.repository.MangaDexChapterDownloadFetcher
 import dev.nestorida.readex.data.repository.ReaderRepository
+import dev.nestorida.readex.worker.WorkManagerDownloadScheduler
 import dev.nestorida.readex.worker.WorkManagerSyncScheduler
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toOkioPath
@@ -33,6 +38,7 @@ class AppContainer(context: Context) {
     val database: ReadexDatabase = ReadexDatabase.build(appContext)
     val preferencesRepository: UserPreferencesRepository = UserPreferencesRepository(appContext)
     val sessionVault: KeystoreSessionVault = KeystoreSessionVault(appContext)
+    val downloadStorage: DownloadStorage = SafDownloadStorage(appContext)
 
     val catalogRepository: CatalogRepository = CatalogRepository(
         api = api,
@@ -46,10 +52,23 @@ class AppContainer(context: Context) {
         syncScheduler = WorkManagerSyncScheduler(appContext),
     )
 
+    val downloadRepository: DownloadRepository = DownloadRepository(
+        downloadDao = database.downloadDao(),
+        readingProgressDao = database.readingProgressDao(),
+        libraryDao = database.libraryDao(),
+        storage = downloadStorage,
+        fetcher = MangaDexChapterDownloadFetcher(api = api, pageLoader = pageLoader),
+        preferencesFlow = preferencesRepository.preferences,
+        scheduler = WorkManagerDownloadScheduler(appContext),
+    )
+
     val readerRepository: ReaderRepository = ReaderRepository(
         api = api,
         pageLoader = pageLoader,
         progressDao = database.readingProgressDao(),
+        downloadDao = database.downloadDao(),
+        downloadStorage = downloadStorage,
+        cacheDir = appContext.cacheDir,
     )
 }
 

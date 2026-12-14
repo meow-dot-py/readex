@@ -107,10 +107,15 @@ import dev.nestorida.readex.domain.model.ReadingLanguage
 import dev.nestorida.readex.domain.model.ReadingProgress
 import dev.nestorida.readex.ui.theme.ReadexColors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 data class ReaderLaunchArgs(
@@ -166,10 +171,13 @@ fun ReaderScreen(
     var manifestLoading by remember(args.chapterId) { mutableStateOf(true) }
     var manifestError by remember(args.chapterId) { mutableStateOf<String?>(null) }
     var pageUrls by remember(args.chapterId) { mutableStateOf<List<String>>(emptyList()) }
+    var isLocalOffline by remember(args.chapterId) { mutableStateOf(false) }
 
     var restoredPosition by remember(args.chapterId) { mutableStateOf(false) }
     var currentPage by rememberSaveable(args.chapterId) { mutableIntStateOf(0) }
     var scrollFraction by rememberSaveable(args.chapterId) { mutableFloatStateOf(0f) }
+    var chapterFinished by remember(args.chapterId) { mutableStateOf(false) }
+    val saveScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
 
     var zoom by rememberSaveable { mutableFloatStateOf(preferences.zoom) }
     var panOffset by remember(args.chapterId) { mutableStateOf(Offset.Zero) }
@@ -186,6 +194,9 @@ fun ReaderScreen(
         try {
             if (!restoredPosition) {
                 val saved = readerRepository.getChapterProgress(args.chapterId)
+                if (saved != null) {
+                    chapterFinished = saved.finished
+                }
                 if (saved != null && !args.startAtBeginning) {
                     currentPage = saved.pageIndex.coerceAtLeast(0)
                     scrollFraction = saved.scrollOffsetFraction.coerceAtLeast(0f)
@@ -197,6 +208,7 @@ fun ReaderScreen(
             }
             val manifest = readerRepository.getManifest(args.chapterId)
             pageUrls = manifest.pageUrls
+            isLocalOffline = manifest.isLocalOffline
             if (currentPage >= manifest.pageUrls.size) {
                 currentPage = (manifest.pageUrls.size - 1).coerceAtLeast(0)
             }
@@ -211,6 +223,8 @@ fun ReaderScreen(
 
     fun persistProgress(finished: Boolean = false) {
         if (pageUrls.isEmpty()) return
+        if (finished) chapterFinished = true
+        val effectiveFinished = finished || chapterFinished
         val progress = ReadingProgress(
             chapterId = args.chapterId,
             mangaId = args.mangaId,
@@ -222,10 +236,14 @@ fun ReaderScreen(
             pageIndex = currentPage.coerceIn(0, pageUrls.lastIndex),
             pageCount = pageUrls.size,
             scrollOffsetFraction = scrollFraction,
-            finished = finished,
+            finished = effectiveFinished,
             updatedAt = System.currentTimeMillis(),
         )
-        scope.launch { readerRepository.saveProgress(progress) }
+        saveScope.launch {
+            withContext(NonCancellable) {
+                readerRepository.saveProgress(progress)
+            }
+        }
     }
 
     DisposableEffect(lifecycleOwner, args.chapterId, pageUrls.size) {
@@ -480,7 +498,8 @@ fun ReaderScreen(
                                             onFinishChapter(args.chapterId, args.mangaId)
                                         },
                                         onSwitchChapter = { target ->
-                                            persistProgress(finished = true)
+                                            val advancingNext = nextChapter != null && target.id == nextChapter.id
+                                            persistProgress(finished = advancingNext)
                                             onSwitchChapter(target)
                                         },
                                     )
@@ -548,15 +567,37 @@ fun ReaderScreen(
                                         Text("Exit", color = ReadexColors.Ink, fontWeight = FontWeight.Bold)
                                     }
                                     Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = args.mangaTitle,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = ReadexColors.Ink,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (isLocalOffline) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = ReadexColors.StatusCompletedBg,
+                                                ) {
+                                                    Text(
+                                                        text = "Offline · CBZ",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = ReadexColors.StatusCompletedText,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        val sourceTag = if (isLocalOffline) "Local CBZ" else "MangaDex"
+                                        val groupPart = args.scanlationGroup.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                                         Text(
-                                            text = args.mangaTitle,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = ReadexColors.Ink,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = "${args.chapterLabel} · ${ReadingLanguage.shortLabelFor(args.languageCode)} · ${args.scanlationGroup} · MangaDex",
+                                            text = "${args.chapterLabel} · ${ReadingLanguage.shortLabelFor(args.languageCode)}$groupPart · $sourceTag",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = ReadexColors.Muted,
                                             maxLines = 1,

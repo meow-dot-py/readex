@@ -85,13 +85,14 @@ class MangaDexApi(
 
         client.newCall(requestBuilder.build()).execute().use { response ->
             val code = response.code
+            val bodyString = response.body?.string().orEmpty()
             if (code !in 200..299) {
                 throw RemoteApiException(
                     statusCode = code,
                     retryAfterSeconds = response.header("Retry-After")?.toLongOrNull(),
+                    apiDetail = OAuthErrorMapper.extractApiDetail(bodyString),
                 )
             }
-            val bodyString = response.body?.string().orEmpty()
             if (T::class == Unit::class) {
                 @Suppress("UNCHECKED_CAST")
                 return@withContext Unit as T
