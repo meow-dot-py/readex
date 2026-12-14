@@ -2,6 +2,7 @@ package dev.nestorida.readex
 
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.disk.DiskCache
@@ -60,6 +61,10 @@ class AppContainer(context: Context) {
         fetcher = MangaDexChapterDownloadFetcher(api = api, pageLoader = pageLoader),
         preferencesFlow = preferencesRepository.preferences,
         scheduler = WorkManagerDownloadScheduler(appContext),
+        isNetworkMetered = {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.isActiveNetworkMetered == true
+        },
     )
 
     val readerRepository: ReaderRepository = ReaderRepository(

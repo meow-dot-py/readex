@@ -54,9 +54,11 @@ class ReaderRepository(
             if (uri.isNotBlank()) {
                 val localPages = tryOpenLocalCbz(chapterId, uri, localRecord.updatedAt)
                 if (!localPages.isNullOrEmpty()) {
+                    // Embed recordUpdatedAt in the local key so re-downloaded chapters never reuse stale RAM bitmaps.
+                    val rev = localRecord.updatedAt
                     return@withContext ChapterManifest(
                         chapterId = chapterId,
-                        pageUrls = localPages.map { "$LOCAL_SCHEME${it.absolutePath}" },
+                        pageUrls = localPages.map { "$LOCAL_SCHEME${it.absolutePath}?v=$rev" },
                         isLocalOffline = true,
                     )
                 }
@@ -75,7 +77,8 @@ class ReaderRepository(
 
     suspend fun loadPage(url: String, forceReload: Boolean = false): DecodedPage {
         if (url.startsWith(LOCAL_SCHEME)) {
-            val file = File(url.removePrefix(LOCAL_SCHEME))
+            val path = url.removePrefix(LOCAL_SCHEME).substringBefore('?')
+            val file = File(path)
             return pageLoader.loadLocalFile(cacheKey = url, file = file)
         }
         return pageLoader.loadPage(url, forceReload)

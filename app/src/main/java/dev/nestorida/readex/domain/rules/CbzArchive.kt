@@ -178,6 +178,9 @@ object CbzArchive {
                 pageCount = ordered.size,
                 sizeBytes = targetFile.length(),
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            tempFile.delete()
+            throw e
         } catch (e: Exception) {
             tempFile.delete()
             throw if (e is IOException) e else IOException("Failed to package CBZ archive.", e)
@@ -271,6 +274,9 @@ object CbzArchive {
             }
             tempDir.deleteRecursively()
             return finalFiles
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            tempDir.deleteRecursively()
+            throw e
         } catch (e: Exception) {
             tempDir.deleteRecursively()
             throw if (e is IOException) e else IOException("Could not open local CBZ archive.", e)

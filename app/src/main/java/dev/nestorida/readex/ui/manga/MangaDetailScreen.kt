@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PauseCircleOutline
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -76,9 +78,11 @@ import dev.nestorida.readex.data.repository.DownloadRepository
 import dev.nestorida.readex.data.repository.EnqueueDownloadResult
 import dev.nestorida.readex.domain.model.AppPreferences
 import dev.nestorida.readex.domain.model.Chapter
+import dev.nestorida.readex.domain.model.CreatorRef
 import dev.nestorida.readex.domain.model.DownloadItem
 import dev.nestorida.readex.domain.model.DownloadState
 import dev.nestorida.readex.domain.model.Manga
+import dev.nestorida.readex.domain.model.MangaTag
 import dev.nestorida.readex.domain.model.ReadingLanguage
 import dev.nestorida.readex.domain.model.ReadingStatus
 import dev.nestorida.readex.domain.model.UserIdentity
@@ -103,6 +107,8 @@ fun MangaDetailScreen(
     accountRepository: AccountRepository,
     downloadRepository: DownloadRepository,
     onBack: () -> Unit,
+    onOpenAuthor: (CreatorRef) -> Unit = {},
+    onOpenTag: (MangaTag) -> Unit = {},
     onOpenChapter: (manga: Manga, chapter: Chapter, allLoadedChapters: List<Chapter>) -> Unit,
 ) {
     val context = LocalContext.current
@@ -162,6 +168,7 @@ fun MangaDetailScreen(
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
+        AppLockGuard.clearSuppression()
         val chapterToQueue = pendingChapterForFolder
         pendingChapterForFolder = null
         if (uri != null) {
@@ -210,14 +217,19 @@ fun MangaDetailScreen(
             ?: preferences.enabledLanguages.toList()
     }
 
-    LaunchedEffect(mangaId, activeLanguages, preferences.enabledContentRatings, chapterOffset, retryTick) {
+    val chapterContentRatings = remember(preferences.enabledContentRatings, manga?.contentRating) {
+        val currentRating = manga?.contentRating
+        if (currentRating != null) preferences.enabledContentRatings + currentRating else preferences.enabledContentRatings
+    }
+
+    LaunchedEffect(mangaId, activeLanguages, chapterContentRatings, chapterOffset, retryTick) {
         loadingChapters = true
         chaptersError = null
         try {
             val page = catalogRepository.getChapters(
                 mangaId = mangaId,
                 languages = activeLanguages,
-                contentRatings = preferences.enabledContentRatings,
+                contentRatings = chapterContentRatings,
                 offset = chapterOffset,
                 limit = 60,
             )
@@ -227,6 +239,9 @@ fun MangaDetailScreen(
             throw e
         } catch (e: Exception) {
             chaptersError = e.localizedMessage ?: "Could not load chapters."
+            if (chapterOffset > 0 && chapters.isNotEmpty()) {
+                chapterOffset = (chapterOffset - 60).coerceAtLeast(0)
+            }
         } finally {
             loadingChapters = false
         }
@@ -236,7 +251,8 @@ fun MangaDetailScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(ReadexColors.Paper)
-            .statusBarsPadding(),
+            .statusBarsPadding()
+            .navigationBarsPadding(),
     ) {
         Row(
             modifier = Modifier
@@ -294,7 +310,57 @@ fun MangaDetailScreen(
                                     style = MaterialTheme.typography.headlineMedium,
                                     color = ReadexColors.Ink,
                                 )
-                                if (currentManga.author.isNotBlank()) {
+                                val creators = remember(currentManga.authors, currentManga.artists) {
+                                    val byId = LinkedHashMap<String, Pair<CreatorRef, MutableList<String>>>()
+                                    currentManga.authors.forEach { ref ->
+                                        byId.getOrPut(ref.id) { ref to mutableListOf() }.second.add("Author")
+                                    }
+                                    currentManga.artists.forEach { ref ->
+                                        byId.getOrPut(ref.id) { ref to mutableListOf() }.second.add("Artist")
+                                    }
+                                    byId.values.map { (ref, roles) ->
+                                        val roleLabel = if (roles.size == 1 && (currentManga.authors.isNotEmpty() && currentManga.artists.isNotEmpty())) {
+                                            " (${roles.first()})"
+                                        } else {
+                                            ""
+                                        }
+                                        ref to "${ref.name}$roleLabel"
+                                    }
+                                }
+                                if (creators.isNotEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        creators.forEach { (creatorRef, label) ->
+                                            Surface(
+                                                onClick = { onOpenAuthor(creatorRef) },
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = ReadexColors.PillActiveBg,
+                                                border = BorderStroke(1.dp, ReadexColors.PillActiveBorder),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Person,
+                                                        contentDescription = null,
+                                                        tint = ReadexColors.AccentLight,
+                                                        modifier = Modifier.size(13.dp),
+                                                    )
+                                                    Text(
+                                                        text = label,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = ReadexColors.AccentLight,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if (currentManga.author.isNotBlank()) {
                                     Text(
                                         text = currentManga.author,
                                         style = MaterialTheme.typography.bodySmall,
@@ -360,7 +426,28 @@ fun MangaDetailScreen(
                             }
                         }
 
-                        if (currentManga.tags.isNotEmpty()) {
+                        if (currentManga.tagItems.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                currentManga.tagItems.forEach { tagItem ->
+                                    Surface(
+                                        onClick = { onOpenTag(tagItem) },
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = ReadexColors.SurfaceVariant,
+                                        border = BorderStroke(1.dp, ReadexColors.Border),
+                                    ) {
+                                        Text(
+                                            text = tagItem.name,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ReadexColors.Ink,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        } else if (currentManga.tags.isNotEmpty()) {
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -442,7 +529,7 @@ fun MangaDetailScreen(
                     onOpen = {
                         if (chapter.isExternal) {
                             val uri = Uri.parse(chapter.externalUrl)
-                            if (uri.scheme in listOf("https", "http")) {
+                            if (uri.scheme?.lowercase() in listOf("https", "http")) {
                                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                                     .onFailure {
                                         Toast.makeText(context, "No browser available", Toast.LENGTH_SHORT).show()

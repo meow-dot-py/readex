@@ -34,10 +34,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.nestorida.readex.domain.model.AppPreferences
 import dev.nestorida.readex.domain.model.Chapter
+import dev.nestorida.readex.domain.model.CreatorRef
 import dev.nestorida.readex.domain.model.DownloadState
 import dev.nestorida.readex.domain.model.LibrarySnapshot
 import dev.nestorida.readex.domain.model.Manga
 import dev.nestorida.readex.ui.account.AccountDialog
+import dev.nestorida.readex.ui.author.AuthorProfileScreen
 import dev.nestorida.readex.ui.components.MainTab
 import dev.nestorida.readex.ui.components.ReadexBottomBar
 import dev.nestorida.readex.ui.components.ReadexTopBar
@@ -74,6 +76,11 @@ class MainActivity : FragmentActivity() {
             }
         }
     }
+}
+
+private sealed interface DetailRoute {
+    data class Series(val mangaId: String, val preview: Manga? = null) : DetailRoute
+    data class Author(val creator: CreatorRef) : DetailRoute
 }
 
 @Composable
@@ -133,10 +140,13 @@ private fun ReadexRoot(container: AppContainer) {
         }
     }
 
-    LaunchedEffect(loadedPreferences?.secureScreenEnabled, isLocked) {
+    LaunchedEffect(loadedPreferences?.secureScreenEnabled, loadedPreferences?.appLockEnabled, isLocked) {
         val host = activity ?: return@LaunchedEffect
         val prefs = loadedPreferences ?: return@LaunchedEffect
-        WindowPrivacyHelper.applyScreenPrivacy(host, secure = prefs.secureScreenEnabled || isLocked)
+        WindowPrivacyHelper.applyScreenPrivacy(
+            host,
+            secure = prefs.secureScreenEnabled || prefs.appLockEnabled || isLocked,
+        )
     }
 
     val latestPrefs by rememberUpdatedState(loadedPreferences)
@@ -145,6 +155,7 @@ private fun ReadexRoot(container: AppContainer) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
+                    promptInFlight = false
                     lastBackgroundElapsed = SystemClock.elapsedRealtime()
                 }
                 Lifecycle.Event.ON_START -> {
@@ -210,246 +221,266 @@ private fun ReadexRoot(container: AppContainer) {
     val currentTab = MainTab.entries.firstOrNull { it.name == currentTabName } ?: MainTab.HOME
 
     var exploreInitialQuery by rememberSaveable { mutableStateOf("") }
+    var exploreInitialTagId by rememberSaveable { mutableStateOf("") }
     var showAccountDialog by rememberSaveable { mutableStateOf(false) }
 
-    var activeMangaId by rememberSaveable { mutableStateOf<String?>(null) }
-    var activeMangaPreview by remember { mutableStateOf<Manga?>(null) }
+    var detailStack by remember { mutableStateOf<List<DetailRoute>>(emptyList()) }
     var activeReader by remember { mutableStateOf<ReaderLaunchArgs?>(null) }
 
-    if (isLocked) {
-        AppLockOverlay(
-            errorMessage = lockError,
-            onRequestUnlock = { triggerBiometricUnlock() },
-            onMoveToBackground = { activity?.moveTaskToBack(true) },
-        )
-        return
+    fun pushSeries(mangaId: String, preview: Manga? = null) {
+        detailStack = detailStack + DetailRoute.Series(mangaId = mangaId, preview = preview)
     }
 
-    // Fullscreen Reader overlay
-    activeReader?.let { readerArgs ->
-        BackHandler { activeReader = null }
-        ReaderScreen(
-            args = readerArgs,
-            preferences = preferences,
-            preferencesRepository = container.preferencesRepository,
-            readerRepository = container.readerRepository,
-            onSwitchChapter = { target ->
-                activeReader = readerArgs.copy(
-                    chapterId = target.id,
-                    chapterLabel = target.displayLabel,
-                    languageCode = target.languageCode,
-                    scanlationGroup = target.scanlationGroup,
-                    startAtBeginning = true,
-                )
-            },
-            onFinishChapter = { chapterId, mangaId ->
-                val owner = identity
-                if (owner != null) {
-                    scope.launch {
-                        try {
-                            val resolvedMangaId = mangaId.ifBlank {
-                                container.readerRepository.resolveParentMangaId(chapterId)
-                            }
-                            container.accountRepository.setChapterRead(owner.id, resolvedMangaId, chapterId, read = true)
-                            Toast.makeText(context, "Chapter marked as read.", Toast.LENGTH_SHORT).show()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            Toast.makeText(context, "Saved offline; will sync when online.", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                } else {
-                    Toast.makeText(context, "Chapter marked as finished.", Toast.LENGTH_SHORT).show()
-                }
-                activeReader = null
-            },
-            onExit = { activeReader = null },
-        )
-        return
+    fun pushAuthor(creator: CreatorRef) {
+        detailStack = detailStack + DetailRoute.Author(creator = creator)
     }
 
-    // Series Detail screen
-    activeMangaId?.let { mangaId ->
-        BackHandler {
-            activeMangaId = null
-            activeMangaPreview = null
+    fun popDetail() {
+        if (detailStack.isNotEmpty()) detailStack = detailStack.dropLast(1)
+    }
+
+    // Layered Box keeps the 5-tab shell, detail backstack, and open dialogs alive across
+    // forward/back navigation and biometric lock/unlock so filters and scroll positions never reset.
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Top-level 5-tab navigation shell
+        BackHandler(enabled = !isLocked && activeReader == null && detailStack.isEmpty() && currentTab != MainTab.HOME) {
+            currentTabName = MainTab.HOME.name
         }
-        MangaDetailScreen(
-            mangaId = mangaId,
-            initialManga = activeMangaPreview,
-            identity = identity,
-            preferences = preferences,
-            preferencesRepository = container.preferencesRepository,
-            catalogRepository = container.catalogRepository,
-            accountRepository = container.accountRepository,
-            downloadRepository = container.downloadRepository,
-            onBack = {
-                activeMangaId = null
-                activeMangaPreview = null
-            },
-            onOpenChapter = { manga, chapter, siblings ->
-                activeReader = ReaderLaunchArgs(
-                    chapterId = chapter.id,
-                    mangaId = manga.id,
-                    mangaTitle = manga.title,
-                    coverUrl = manga.coverUrl,
-                    chapterLabel = chapter.displayLabel,
-                    languageCode = chapter.languageCode,
-                    scanlationGroup = chapter.scanlationGroup,
-                    siblingChapters = siblings,
-                )
-            },
-        )
-        return
-    }
 
-    // Top-level 5-tab navigation shell
-    BackHandler(enabled = currentTab != MainTab.HOME) {
-        currentTabName = MainTab.HOME.name
-    }
-
-    Scaffold(
-        containerColor = ReadexColors.Paper,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            ReadexTopBar(
-                identity = identity,
-                pendingSyncCount = library.pendingMutationsCount,
-                onBrandClick = { currentTabName = MainTab.HOME.name },
-                onAccountClick = { showAccountDialog = true },
-            )
-        },
-        bottomBar = {
-            ReadexBottomBar(
-                currentTab = currentTab,
-                onSelect = { currentTabName = it.name },
-            )
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            when (currentTab) {
-                MainTab.HOME -> HomeScreen(
-                    preferences = preferences,
-                    latestProgress = latestProgress,
-                    library = library,
-                    downloadedBytes = downloadedBytes,
-                    downloadedCount = downloadItems.count { it.state == DownloadState.COMPLETED },
-                    catalogRepository = container.catalogRepository,
-                    onSearchCatalog = { query ->
-                        exploreInitialQuery = query
-                        currentTabName = MainTab.EXPLORE.name
-                    },
-                    onResumeChapter = { progress ->
-                        activeReader = ReaderLaunchArgs(
-                            chapterId = progress.chapterId,
-                            mangaId = progress.mangaId,
-                            mangaTitle = progress.mangaTitle,
-                            coverUrl = progress.coverUrl,
-                            chapterLabel = progress.chapterLabel,
-                            languageCode = progress.languageCode,
-                            scanlationGroup = progress.scanlationGroup,
-                            startAtBeginning = progress.finished,
-                        )
-                    },
-                    onOpenManga = { manga ->
-                        activeMangaPreview = manga
-                        activeMangaId = manga.id
-                    },
-                    onOpenMangaId = { id ->
-                        activeMangaPreview = library.mangaById[id]
-                        activeMangaId = id
-                    },
-                    onNavigateExplore = { currentTabName = MainTab.EXPLORE.name },
-                    onNavigateLibrary = { currentTabName = MainTab.LIBRARY.name },
-                    onNavigateDownloads = { currentTabName = MainTab.DOWNLOADS.name },
-                )
-
-                MainTab.EXPLORE -> ExploreScreen(
-                    initialQuery = exploreInitialQuery,
-                    onInitialQueryConsumed = { exploreInitialQuery = "" },
-                    preferences = preferences,
-                    catalogRepository = container.catalogRepository,
-                    onOpenManga = { manga ->
-                        activeMangaPreview = manga
-                        activeMangaId = manga.id
-                    },
-                )
-
-                MainTab.LIBRARY -> LibraryScreen(
+        Scaffold(
+            containerColor = ReadexColors.Paper,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                ReadexTopBar(
                     identity = identity,
-                    library = library,
-                    accountRepository = container.accountRepository,
-                    onOpenAccountDialog = { showAccountDialog = true },
-                    onOpenManga = { manga ->
-                        activeMangaPreview = manga
-                        activeMangaId = manga.id
-                    },
+                    pendingSyncCount = library.pendingMutationsCount,
+                    onBrandClick = { currentTabName = MainTab.HOME.name },
+                    onAccountClick = { showAccountDialog = true },
                 )
+            },
+            bottomBar = {
+                ReadexBottomBar(
+                    currentTab = currentTab,
+                    onSelect = { currentTabName = it.name },
+                )
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                when (currentTab) {
+                    MainTab.HOME -> HomeScreen(
+                        preferences = preferences,
+                        latestProgress = latestProgress,
+                        library = library,
+                        downloadedBytes = downloadedBytes,
+                        downloadedCount = downloadItems.count { it.state == DownloadState.COMPLETED },
+                        catalogRepository = container.catalogRepository,
+                        onSearchCatalog = { query ->
+                            exploreInitialQuery = query
+                            currentTabName = MainTab.EXPLORE.name
+                        },
+                        onResumeChapter = { progress ->
+                            activeReader = ReaderLaunchArgs(
+                                chapterId = progress.chapterId,
+                                mangaId = progress.mangaId,
+                                mangaTitle = progress.mangaTitle,
+                                coverUrl = progress.coverUrl,
+                                chapterLabel = progress.chapterLabel,
+                                languageCode = progress.languageCode,
+                                scanlationGroup = progress.scanlationGroup,
+                                startAtBeginning = progress.finished,
+                            )
+                        },
+                        onOpenManga = { manga -> pushSeries(manga.id, manga) },
+                        onOpenMangaId = { id -> pushSeries(id, library.mangaById[id]) },
+                        onNavigateExplore = { currentTabName = MainTab.EXPLORE.name },
+                        onNavigateLibrary = { currentTabName = MainTab.LIBRARY.name },
+                        onNavigateDownloads = { currentTabName = MainTab.DOWNLOADS.name },
+                    )
 
-                MainTab.DOWNLOADS -> DownloadsScreen(
-                    preferences = preferences,
-                    preferencesRepository = container.preferencesRepository,
-                    downloadRepository = container.downloadRepository,
-                    downloads = downloadItems,
-                    readChapterIds = readChapterIds,
-                    ownerId = identity?.id,
-                    downloadedBytes = downloadedBytes,
-                    onOpenDownloadedChapter = { item ->
-                        val offlineSiblings = downloadItems
-                            .filter { it.mangaId == item.mangaId && it.state == DownloadState.COMPLETED }
-                            .sortedByDescending { it.chapterNumber?.toDoubleOrNull() ?: -1.0 }
-                            .map { dl ->
-                                Chapter(
-                                    id = dl.chapterId,
-                                    mangaId = dl.mangaId,
-                                    volume = dl.volume,
-                                    chapter = dl.chapterNumber,
-                                    title = null,
-                                    languageCode = dl.languageCode,
-                                    scanlationGroup = dl.scanlationGroup,
-                                    externalUrl = null,
-                                    pagesCount = dl.pageCount,
-                                    publishedAt = null,
-                                )
-                            }
-                        activeReader = ReaderLaunchArgs(
-                            chapterId = item.chapterId,
-                            mangaId = item.mangaId,
-                            mangaTitle = item.mangaTitle,
-                            coverUrl = item.coverUrl,
-                            chapterLabel = item.chapterLabel,
-                            languageCode = item.languageCode,
-                            scanlationGroup = item.scanlationGroup,
-                            siblingChapters = offlineSiblings,
-                        )
-                    },
-                    onNavigateRules = { currentTabName = MainTab.RULES.name },
-                )
+                    MainTab.EXPLORE -> ExploreScreen(
+                        initialQuery = exploreInitialQuery,
+                        onInitialQueryConsumed = { exploreInitialQuery = "" },
+                        initialTagId = exploreInitialTagId,
+                        onInitialTagConsumed = { exploreInitialTagId = "" },
+                        preferences = preferences,
+                        catalogRepository = container.catalogRepository,
+                        onOpenManga = { manga -> pushSeries(manga.id, manga) },
+                        onOpenAuthor = { creator -> pushAuthor(creator) },
+                    )
 
-                MainTab.RULES -> RulesScreen(
-                    preferences = preferences,
-                    preferencesRepository = container.preferencesRepository,
-                )
+                    MainTab.LIBRARY -> LibraryScreen(
+                        identity = identity,
+                        library = library,
+                        accountRepository = container.accountRepository,
+                        onOpenAccountDialog = { showAccountDialog = true },
+                        onOpenManga = { manga -> pushSeries(manga.id, manga) },
+                    )
+
+                    MainTab.DOWNLOADS -> DownloadsScreen(
+                        preferences = preferences,
+                        preferencesRepository = container.preferencesRepository,
+                        downloadRepository = container.downloadRepository,
+                        downloads = downloadItems,
+                        readChapterIds = readChapterIds,
+                        ownerId = identity?.id,
+                        downloadedBytes = downloadedBytes,
+                        onOpenDownloadedChapter = { item ->
+                            val offlineSiblings = downloadItems
+                                .filter { it.mangaId == item.mangaId && it.state == DownloadState.COMPLETED }
+                                .sortedByDescending { it.chapterNumber?.toDoubleOrNull() ?: -1.0 }
+                                .map { dl ->
+                                    Chapter(
+                                        id = dl.chapterId,
+                                        mangaId = dl.mangaId,
+                                        volume = dl.volume,
+                                        chapter = dl.chapterNumber,
+                                        title = null,
+                                        languageCode = dl.languageCode,
+                                        scanlationGroup = dl.scanlationGroup,
+                                        externalUrl = null,
+                                        pagesCount = dl.pageCount,
+                                        publishedAt = null,
+                                    )
+                                }
+                            activeReader = ReaderLaunchArgs(
+                                chapterId = item.chapterId,
+                                mangaId = item.mangaId,
+                                mangaTitle = item.mangaTitle,
+                                coverUrl = item.coverUrl,
+                                chapterLabel = item.chapterLabel,
+                                languageCode = item.languageCode,
+                                scanlationGroup = item.scanlationGroup,
+                                siblingChapters = offlineSiblings,
+                            )
+                        },
+                        onNavigateRules = { currentTabName = MainTab.RULES.name },
+                    )
+
+                    MainTab.RULES -> RulesScreen(
+                        preferences = preferences,
+                        preferencesRepository = container.preferencesRepository,
+                    )
+                }
             }
         }
-    }
 
-    if (showAccountDialog) {
-        AccountDialog(
-            identity = identity,
-            pendingSyncCount = library.pendingMutationsCount,
-            accountRepository = container.accountRepository,
-            onDismiss = { showAccountDialog = false },
-            onSignedIn = {
-                val owner = container.accountRepository.identity.value
-                if (owner != null) {
-                    scope.launch { runCatching { container.accountRepository.syncLibrary(owner.id) } }
+        // Detail backstack layered on top so underlying screens preserve state on back navigation.
+        detailStack.forEachIndexed { index, route ->
+            val isTopDetail = index == detailStack.lastIndex && activeReader == null && !isLocked
+            androidx.compose.runtime.key(index, route) {
+                BackHandler(enabled = isTopDetail) { popDetail() }
+                when (route) {
+                    is DetailRoute.Series -> {
+                        MangaDetailScreen(
+                            mangaId = route.mangaId,
+                            initialManga = route.preview,
+                            identity = identity,
+                            preferences = preferences,
+                            preferencesRepository = container.preferencesRepository,
+                            catalogRepository = container.catalogRepository,
+                            accountRepository = container.accountRepository,
+                            downloadRepository = container.downloadRepository,
+                            onBack = { popDetail() },
+                            onOpenAuthor = { creator -> pushAuthor(creator) },
+                            onOpenTag = { tag ->
+                                detailStack = emptyList()
+                                exploreInitialTagId = tag.id
+                                currentTabName = MainTab.EXPLORE.name
+                            },
+                            onOpenChapter = { manga, chapter, siblings ->
+                                activeReader = ReaderLaunchArgs(
+                                    chapterId = chapter.id,
+                                    mangaId = manga.id,
+                                    mangaTitle = manga.title,
+                                    coverUrl = manga.coverUrl,
+                                    chapterLabel = chapter.displayLabel,
+                                    languageCode = chapter.languageCode,
+                                    scanlationGroup = chapter.scanlationGroup,
+                                    siblingChapters = siblings,
+                                )
+                            },
+                        )
+                    }
+                    is DetailRoute.Author -> {
+                        AuthorProfileScreen(
+                            creator = route.creator,
+                            preferences = preferences,
+                            catalogRepository = container.catalogRepository,
+                            onBack = { popDetail() },
+                            onOpenManga = { manga -> pushSeries(manga.id, manga) },
+                        )
+                    }
                 }
-            },
-        )
+            }
+        }
+
+        // Fullscreen Reader overlay
+        activeReader?.let { readerArgs ->
+            BackHandler(enabled = !isLocked) { activeReader = null }
+            ReaderScreen(
+                args = readerArgs,
+                preferences = preferences,
+                preferencesRepository = container.preferencesRepository,
+                readerRepository = container.readerRepository,
+                onSwitchChapter = { target ->
+                    activeReader = readerArgs.copy(
+                        chapterId = target.id,
+                        chapterLabel = target.displayLabel,
+                        languageCode = target.languageCode,
+                        scanlationGroup = target.scanlationGroup,
+                        startAtBeginning = true,
+                    )
+                },
+                onFinishChapter = { chapterId, mangaId ->
+                    val owner = identity
+                    if (owner != null) {
+                        scope.launch {
+                            try {
+                                val resolvedMangaId = mangaId.ifBlank {
+                                    container.readerRepository.resolveParentMangaId(chapterId)
+                                }
+                                container.accountRepository.setChapterRead(owner.id, resolvedMangaId, chapterId, read = true)
+                                Toast.makeText(context, "Chapter marked as read.", Toast.LENGTH_SHORT).show()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "Saved offline; will sync when online.", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    } else {
+                        Toast.makeText(context, "Chapter marked as finished.", Toast.LENGTH_SHORT).show()
+                    }
+                    activeReader = null
+                },
+                onExit = { activeReader = null },
+            )
+        }
+
+        if (showAccountDialog && !isLocked) {
+            AccountDialog(
+                identity = identity,
+                pendingSyncCount = library.pendingMutationsCount,
+                accountRepository = container.accountRepository,
+                onDismiss = { showAccountDialog = false },
+                onSignedIn = {
+                    val owner = container.accountRepository.identity.value
+                    if (owner != null) {
+                        scope.launch { runCatching { container.accountRepository.syncLibrary(owner.id) } }
+                    }
+                },
+            )
+        }
+
+        if (isLocked) {
+            AppLockOverlay(
+                errorMessage = lockError,
+                onRequestUnlock = { triggerBiometricUnlock() },
+                onMoveToBackground = { activity?.moveTaskToBack(true) },
+            )
+        }
     }
 }

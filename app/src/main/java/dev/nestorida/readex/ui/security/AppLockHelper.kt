@@ -3,6 +3,7 @@ package dev.nestorida.readex.ui.security
 import android.app.Activity
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.biometric.BiometricManager
@@ -37,20 +38,29 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import dev.nestorida.readex.ui.theme.InstrumentSerif
 import dev.nestorida.readex.ui.theme.ReadexColors
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Allows short internal system pickers (like the Android SAF folder picker) to return to Readex
- * without triggering an immediate biometric re-lock.
+ * without triggering an immediate biometric re-lock. Expires automatically after [TTL_MILLIS]
+ * so abandoning the picker never leaves biometric lock suppressed indefinitely.
  */
 object AppLockGuard {
-    private val suppressOnce = AtomicBoolean(false)
+    private const val TTL_MILLIS = 120_000L
+    private val suppressedUntilMs = AtomicLong(0L)
 
     fun suppressNextResumeLock() {
-        suppressOnce.set(true)
+        suppressedUntilMs.set(SystemClock.elapsedRealtime() + TTL_MILLIS)
     }
 
-    fun consumeSuppression(): Boolean = suppressOnce.getAndSet(false)
+    fun clearSuppression() {
+        suppressedUntilMs.set(0L)
+    }
+
+    fun consumeSuppression(): Boolean {
+        val until = suppressedUntilMs.getAndSet(0L)
+        return until > 0L && SystemClock.elapsedRealtime() <= until
+    }
 }
 
 object WindowPrivacyHelper {
@@ -109,7 +119,8 @@ object BiometricAuthHelper {
             .setSubtitle(subtitle)
             .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
             .build()
-        prompt.authenticate(promptInfo)
+        runCatching { prompt.authenticate(promptInfo) }
+            .onFailure { onError(it.localizedMessage ?: "Biometric authentication unavailable.") }
     }
 }
 

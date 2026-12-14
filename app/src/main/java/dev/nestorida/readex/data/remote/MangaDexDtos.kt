@@ -1,17 +1,53 @@
 package dev.nestorida.readex.data.remote
 
+import dev.nestorida.readex.domain.model.AuthorLink
+import dev.nestorida.readex.domain.model.AuthorProfile
 import dev.nestorida.readex.domain.model.Chapter
 import dev.nestorida.readex.domain.model.ContentRating
+import dev.nestorida.readex.domain.model.CreatorRef
 import dev.nestorida.readex.domain.model.CustomList
 import dev.nestorida.readex.domain.model.Manga
 import dev.nestorida.readex.domain.model.MangaTag
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+
+/**
+ * MangaDex's PHP/Symfony API serializes empty localized maps (`biography`, `description`, `title`)
+ * as an empty JSON array `[]` instead of `{}`. This serializer safely accepts both.
+ */
+object LocalizedMapSerializer : KSerializer<Map<String, String>> {
+    private val delegate = MapSerializer(String.serializer(), String.serializer())
+    override val descriptor: SerialDescriptor = delegate.descriptor
+
+    override fun deserialize(decoder: Decoder): Map<String, String> {
+        val jsonDecoder = decoder as? JsonDecoder ?: return delegate.deserialize(decoder)
+        return when (val element = jsonDecoder.decodeJsonElement()) {
+            is JsonObject -> element.entries.mapNotNull { (k, v) ->
+                val text = (v as? JsonPrimitive)?.contentOrNull
+                if (text != null) k to text else null
+            }.toMap()
+            is JsonArray -> emptyMap()
+            else -> emptyMap()
+        }
+    }
+
+    override fun serialize(encoder: Encoder, value: Map<String, String>) {
+        delegate.serialize(encoder, value)
+    }
+}
 
 @Serializable
 data class MangaListResponse(
@@ -33,9 +69,9 @@ data class MangaDataDto(
 
 @Serializable
 data class MangaAttributesDto(
-    val title: Map<String, String> = emptyMap(),
-    val altTitles: List<Map<String, String>> = emptyList(),
-    val description: Map<String, String> = emptyMap(),
+    @Serializable(with = LocalizedMapSerializer::class) val title: Map<String, String> = emptyMap(),
+    val altTitles: List<@Serializable(with = LocalizedMapSerializer::class) Map<String, String>> = emptyList(),
+    @Serializable(with = LocalizedMapSerializer::class) val description: Map<String, String> = emptyMap(),
     val status: String? = null,
     val year: Int? = null,
     val contentRating: String? = null,
@@ -55,7 +91,7 @@ data class TagDto(
 
 @Serializable
 data class TagAttributesDto(
-    val name: Map<String, String> = emptyMap(),
+    @Serializable(with = LocalizedMapSerializer::class) val name: Map<String, String> = emptyMap(),
     val group: String = "",
 )
 
@@ -185,6 +221,43 @@ data class AtHomeReportRequest(
     val duration: Long,
 )
 
+@Serializable
+data class AuthorListResponse(
+    val data: List<AuthorDataDto> = emptyList(),
+    val total: Int = 0,
+)
+
+@Serializable
+data class AuthorSingleResponse(
+    val data: AuthorDataDto,
+)
+
+@Serializable
+data class AuthorDataDto(
+    val id: String,
+    val attributes: AuthorAttributesDto = AuthorAttributesDto(),
+)
+
+@Serializable
+data class AuthorAttributesDto(
+    val name: String = "",
+    @Serializable(with = LocalizedMapSerializer::class) val biography: Map<String, String> = emptyMap(),
+    val twitter: String? = null,
+    val pixiv: String? = null,
+    val melonBook: String? = null,
+    val fanBox: String? = null,
+    val booth: String? = null,
+    val nicoVideo: String? = null,
+    val skeb: String? = null,
+    val fantia: String? = null,
+    val tumblr: String? = null,
+    val youtube: String? = null,
+    val weibo: String? = null,
+    val naver: String? = null,
+    val namicomi: String? = null,
+    val website: String? = null,
+)
+
 object MangaDexMappers {
     fun Map<String, String>.localized(preferred: String = "en"): String =
         this[preferred]?.takeIf { it.isNotBlank() }
@@ -216,14 +289,31 @@ object MangaDexMappers {
             ?: dto.attributes.title.localized()
             .ifBlank { "Untitled" }
 
-        val author = dto.relationships
-            .firstOrNull { it.type == "author" }
-            ?.attributes
-            .stringField("name")
+        val authors = dto.relationships
+            .filter { it.type == "author" && it.id.isNotBlank() }
+            .mapNotNull { rel ->
+                val name = rel.attributes.stringField("name").trim()
+                if (name.isBlank()) null else CreatorRef(id = rel.id, name = name)
+            }
+            .distinctBy { it.id }
 
-        val tags = dto.attributes.tags
-            .mapNotNull { it.attributes.name.localized().takeIf(String::isNotBlank) }
-            .take(8)
+        val artists = dto.relationships
+            .filter { it.type == "artist" && it.id.isNotBlank() }
+            .mapNotNull { rel ->
+                val name = rel.attributes.stringField("name").trim()
+                if (name.isBlank()) null else CreatorRef(id = rel.id, name = name)
+            }
+            .distinctBy { it.id }
+
+        val author = authors.joinToString(", ") { it.name }
+            .ifBlank { artists.joinToString(", ") { it.name } }
+
+        val tagItems = dto.attributes.tags
+            .map(::toTag)
+            .filter { it.name.isNotBlank() }
+            .distinctBy { it.id }
+
+        val tags = tagItems.map { it.name }.take(12)
 
         return Manga(
             id = dto.id,
@@ -235,6 +325,48 @@ object MangaDexMappers {
             year = dto.attributes.year,
             author = author,
             tags = tags,
+            authors = authors,
+            artists = artists,
+            tagItems = tagItems,
+        )
+    }
+
+    fun toAuthorRef(dto: AuthorDataDto): CreatorRef = CreatorRef(
+        id = dto.id,
+        name = dto.attributes.name.trim().ifBlank { "Unknown creator" },
+    )
+
+    fun toAuthorProfile(dto: AuthorDataDto): AuthorProfile {
+        val attrs = dto.attributes
+        val candidates = listOf(
+            "Website" to attrs.website,
+            "Twitter / X" to attrs.twitter,
+            "Pixiv" to attrs.pixiv,
+            "Fanbox" to attrs.fanBox,
+            "Skeb" to attrs.skeb,
+            "Booth" to attrs.booth,
+            "YouTube" to attrs.youtube,
+            "Tumblr" to attrs.tumblr,
+            "Fantia" to attrs.fantia,
+            "Melonbooks" to attrs.melonBook,
+            "Niconico" to attrs.nicoVideo,
+            "Naver" to attrs.naver,
+            "NamiComi" to attrs.namicomi,
+            "Weibo" to attrs.weibo,
+        )
+        val links = candidates.mapNotNull { (label, rawUrl) ->
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
+                AuthorLink(label = label, url = trimmed)
+            } else {
+                null
+            }
+        }
+        return AuthorProfile(
+            id = dto.id,
+            name = attrs.name.trim().ifBlank { "Unknown creator" },
+            biography = attrs.biography.localized(),
+            links = links,
         )
     }
 

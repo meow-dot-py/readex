@@ -24,6 +24,7 @@ import dev.nestorida.readex.domain.rules.CbzPageInput
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
@@ -84,9 +85,11 @@ class DownloadRepository(
     private val scheduler: DownloadScheduler = object : DownloadScheduler {
         override fun scheduleQueue(requireUnmetered: Boolean) = Unit
     },
+    private val isNetworkMetered: () -> Boolean = { false },
     private val nowMillis: () -> Long = { System.currentTimeMillis() },
 ) {
     private val processMutex = Mutex()
+    private val enqueueMutex = Mutex()
     private val inFlightJobs = ConcurrentHashMap<String, Job>()
 
     fun observeAllDownloads(): Flow<List<DownloadItem>> =
@@ -141,37 +144,50 @@ class DownloadRepository(
         chapter: Chapter,
         isAutomatic: Boolean,
     ): EnqueueDownloadResult = withContext(Dispatchers.IO) {
+        enqueueMutex.withLock {
+            enqueueDownloadLocked(manga, chapter, isAutomatic)
+        }
+    }
+
+    private suspend fun enqueueDownloadLocked(
+        manga: Manga,
+        chapter: Chapter,
+        isAutomatic: Boolean,
+    ): EnqueueDownloadResult {
         if (!ContentRating.isPermitted(manga.contentRating.apiValue)) {
-            return@withContext EnqueueDownloadResult.Blocked("Pornographic titles cannot be downloaded.")
+            return EnqueueDownloadResult.Blocked("Pornographic titles cannot be downloaded.")
         }
         if (chapter.isExternal) {
-            return@withContext EnqueueDownloadResult.Blocked("Externally hosted chapters cannot be downloaded.")
+            return EnqueueDownloadResult.Blocked("Externally hosted chapters cannot be downloaded.")
         }
         if (isAutomatic && downloadDao.isTombstoned(chapter.id)) {
-            return@withContext EnqueueDownloadResult.SkippedTombstoned
+            return EnqueueDownloadResult.SkippedTombstoned
         }
 
         val prefs = preferencesFlow.first()
         when (storage.checkFolderAccess(prefs.storageFolderUri)) {
-            FolderAccessState.NotConfigured -> return@withContext EnqueueDownloadResult.NeedsFolder
-            is FolderAccessState.PermissionLost -> return@withContext EnqueueDownloadResult.NeedsFolder
+            FolderAccessState.NotConfigured -> return EnqueueDownloadResult.NeedsFolder
+            is FolderAccessState.PermissionLost -> return EnqueueDownloadResult.NeedsFolder
             is FolderAccessState.Ready -> Unit
         }
 
         val existing = downloadDao.getByChapterId(chapter.id)
+        var keepExistingProgress = false
         if (existing != null) {
             when (DownloadState.fromDb(existing.state)) {
                 DownloadState.COMPLETED -> {
                     val uri = existing.documentUri.orEmpty()
                     if (uri.isNotBlank() && storage.exists(uri)) {
-                        return@withContext EnqueueDownloadResult.AlreadyCompleted
+                        return EnqueueDownloadResult.AlreadyCompleted
                     }
+                    // Externally deleted CBZ: reset progress to 0 instead of showing 100% while queued.
+                    storage.deleteReaderCache(chapter.id)
                 }
                 DownloadState.QUEUED, DownloadState.DOWNLOADING -> {
                     scheduler.scheduleQueue(requireUnmetered = isAutomatic && prefs.wifiOnlyDownloads)
-                    return@withContext EnqueueDownloadResult.AlreadyQueued
+                    return EnqueueDownloadResult.AlreadyQueued
                 }
-                else -> Unit
+                else -> keepExistingProgress = true
             }
         }
 
@@ -194,7 +210,7 @@ class DownloadRepository(
                     pageCount = chapter.pagesCount.coerceAtLeast(0),
                     state = DownloadState.PAUSED_QUOTA.dbValue,
                     updatedAt = nowMillis(),
-                    downloadedPages = existing?.downloadedPages ?: 0,
+                    downloadedPages = if (keepExistingProgress) existing?.downloadedPages ?: 0 else 0,
                     errorMessage = quotaMessage(usedBytes, prefs.storageQuotaMb),
                     scanlationGroup = chapter.scanlationGroup,
                     coverUrl = manga.coverUrl,
@@ -203,7 +219,7 @@ class DownloadRepository(
                     isAutomatic = true,
                 ),
             )
-            return@withContext EnqueueDownloadResult.Blocked(quotaMessage(usedBytes, prefs.storageQuotaMb))
+            return EnqueueDownloadResult.Blocked(quotaMessage(usedBytes, prefs.storageQuotaMb))
         }
 
         // Manual re-download clears any prior deliberate-delete tombstone.
@@ -222,10 +238,10 @@ class DownloadRepository(
                 relativePath = location.relativePath,
                 documentUri = null,
                 sizeBytes = 0L,
-                pageCount = chapter.pagesCount.coerceAtLeast(existing?.pageCount ?: 0),
+                pageCount = chapter.pagesCount.coerceAtLeast(if (keepExistingProgress) existing?.pageCount ?: 0 else 0),
                 state = DownloadState.QUEUED.dbValue,
                 updatedAt = nowMillis(),
-                downloadedPages = existing?.downloadedPages ?: 0,
+                downloadedPages = if (keepExistingProgress) existing?.downloadedPages ?: 0 else 0,
                 errorMessage = null,
                 scanlationGroup = chapter.scanlationGroup,
                 coverUrl = manga.coverUrl,
@@ -235,7 +251,7 @@ class DownloadRepository(
             ),
         )
         scheduler.scheduleQueue(requireUnmetered = isAutomatic && prefs.wifiOnlyDownloads)
-        EnqueueDownloadResult.Queued(overQuotaWarning = overQuota)
+        return EnqueueDownloadResult.Queued(overQuotaWarning = overQuota)
     }
 
     suspend fun pauseDownload(chapterId: String) = withContext(Dispatchers.IO) {
@@ -309,6 +325,7 @@ class DownloadRepository(
             }
         }
         storage.deleteStaging(chapterId)
+        storage.deleteReaderCache(chapterId)
     }
 
     suspend fun deleteAllRead(ownerId: String?): DeleteReadResult = withContext(Dispatchers.IO) {
@@ -328,6 +345,7 @@ class DownloadRepository(
                 item.documentUri?.takeIf { it.isNotBlank() }?.let { storage.deleteDocument(it) }
                 downloadDao.delete(item.chapterId)
                 storage.deleteStaging(item.chapterId)
+                storage.deleteReaderCache(item.chapterId)
                 downloadDao.upsertTombstone(
                     DeletedChapterTombstoneEntity(
                         chapterId = item.chapterId,
@@ -343,26 +361,24 @@ class DownloadRepository(
     }
 
     /**
-     * Reconciles Room state with SAF storage and cache staging:
-     * - Recovers interrupted `DOWNLOADING` entries back to `QUEUED` and restarts the worker.
-     * - Cleans up orphan staging directories left behind by crashes/cancellations.
-     * - Removes stale `COMPLETED` entries if the user manually deleted the `.cbz` from Android Files
-     *   (only when folder access is confirmed Ready so temporary permission revocations never wipe records).
+     * Reconciles Room state with SAF storage and cache staging.
+     * Skips reconciling active downloads if the queue processor currently holds [processMutex].
      */
     suspend fun reconcileStorage() = withContext(Dispatchers.IO) {
-        val prefs = preferencesFlow.first()
-        val folderState = storage.checkFolderAccess(prefs.storageFolderUri)
-        val all = downloadDao.getAll()
+        if (!processMutex.tryLock()) return@withContext
+        try {
+            val prefs = preferencesFlow.first()
+            val folderState = storage.checkFolderAccess(prefs.storageFolderUri)
+            val all = downloadDao.getAll()
 
-        val activeIds = mutableSetOf<String>()
-        var needsManualReschedule = false
-        var needsAutoReschedule = false
+            val activeIds = mutableSetOf<String>()
+            var needsManualReschedule = false
+            var needsAutoReschedule = false
 
-        for (item in all) {
-            val state = DownloadState.fromDb(item.state)
-            when (state) {
-                DownloadState.DOWNLOADING -> {
-                    if (!processMutex.isLocked) {
+            for (item in all) {
+                val state = DownloadState.fromDb(item.state)
+                when (state) {
+                    DownloadState.DOWNLOADING -> {
                         downloadDao.updateState(
                             chapterId = item.chapterId,
                             state = DownloadState.QUEUED.dbValue,
@@ -370,48 +386,48 @@ class DownloadRepository(
                             updatedAt = nowMillis(),
                         )
                         if (item.isAutomatic) needsAutoReschedule = true else needsManualReschedule = true
+                        activeIds += item.chapterId
                     }
-                    activeIds += item.chapterId
-                }
-                DownloadState.QUEUED -> {
-                    activeIds += item.chapterId
-                    if (!processMutex.isLocked) {
+                    DownloadState.QUEUED -> {
+                        activeIds += item.chapterId
                         if (item.isAutomatic) needsAutoReschedule = true else needsManualReschedule = true
                     }
-                }
-                DownloadState.PAUSED, DownloadState.PAUSED_QUOTA, DownloadState.PAUSED_FOLDER -> {
-                    activeIds += item.chapterId
-                }
-                DownloadState.COMPLETED -> {
-                    if (folderState is FolderAccessState.Ready) {
-                        val uri = item.documentUri.orEmpty()
-                        if (uri.isBlank() || !storage.exists(uri)) {
-                            downloadDao.delete(item.chapterId)
-                            downloadDao.upsertTombstone(
-                                DeletedChapterTombstoneEntity(
-                                    chapterId = item.chapterId,
-                                    mangaId = item.mangaId,
-                                    deletedAt = nowMillis(),
-                                ),
-                            )
+                    DownloadState.PAUSED, DownloadState.PAUSED_QUOTA, DownloadState.PAUSED_FOLDER -> {
+                        activeIds += item.chapterId
+                    }
+                    DownloadState.COMPLETED -> {
+                        if (folderState is FolderAccessState.Ready) {
+                            val uri = item.documentUri.orEmpty()
+                            if (uri.isBlank() || !storage.exists(uri)) {
+                                downloadDao.delete(item.chapterId)
+                                storage.deleteReaderCache(item.chapterId)
+                                downloadDao.upsertTombstone(
+                                    DeletedChapterTombstoneEntity(
+                                        chapterId = item.chapterId,
+                                        mangaId = item.mangaId,
+                                        deletedAt = nowMillis(),
+                                    ),
+                                )
+                            }
                         }
                     }
-                }
-                DownloadState.FAILED -> {
-                    // Keep staging if user wants to retry; clean up only after explicit cancel/delete.
-                    activeIds += item.chapterId
+                    DownloadState.FAILED -> {
+                        activeIds += item.chapterId
+                    }
                 }
             }
-        }
 
-        storage.cleanupOrphanStaging(activeIds)
+            storage.cleanupOrphanStaging(activeIds)
 
-        if (folderState is FolderAccessState.Ready) {
-            if (needsManualReschedule) {
-                scheduler.scheduleQueue(requireUnmetered = false)
-            } else if (needsAutoReschedule) {
-                scheduler.scheduleQueue(requireUnmetered = prefs.wifiOnlyDownloads)
+            if (folderState is FolderAccessState.Ready) {
+                if (needsManualReschedule) {
+                    scheduler.scheduleQueue(requireUnmetered = false)
+                } else if (needsAutoReschedule) {
+                    scheduler.scheduleQueue(requireUnmetered = prefs.wifiOnlyDownloads)
+                }
             }
+        } finally {
+            processMutex.unlock()
         }
     }
 
@@ -444,10 +460,20 @@ class DownloadRepository(
     suspend fun processQueuedDownloads(): Boolean = withContext(Dispatchers.IO) {
         processMutex.withLock {
             var shouldRetryTransient = false
+            val skippedWifiAuto = mutableSetOf<String>()
             while (true) {
+                val prefs = preferencesFlow.first()
+                val metered = isNetworkMetered()
                 val queued = downloadDao.getByState(DownloadState.QUEUED.dbValue)
+                    .filterNot { it.chapterId in skippedWifiAuto }
                 if (queued.isEmpty()) break
                 val next = queued.first()
+                if (next.isAutomatic && prefs.wifiOnlyDownloads && metered) {
+                    // Do not drain Wi-Fi-only automatic downloads when running on cellular.
+                    skippedWifiAuto += next.chapterId
+                    scheduler.scheduleQueue(requireUnmetered = true)
+                    continue
+                }
                 val retry = processSingleRecord(next)
                 if (retry) shouldRetryTransient = true
             }
@@ -512,15 +538,17 @@ class DownloadRepository(
             }
         } catch (e: CancellationException) {
             if (!parentContext.isActive) {
-                // Worker itself was stopped by Android/WorkManager: keep staging and re-queue.
-                val current = downloadDao.getByChapterId(chapterId)
-                if (current != null && DownloadState.fromDb(current.state) == DownloadState.DOWNLOADING) {
-                    downloadDao.updateState(
-                        chapterId = chapterId,
-                        state = DownloadState.QUEUED.dbValue,
-                        errorMessage = null,
-                        updatedAt = nowMillis(),
-                    )
+                // Worker itself was stopped by Android/WorkManager: persist QUEUED under NonCancellable!
+                withContext(NonCancellable) {
+                    val current = downloadDao.getByChapterId(chapterId)
+                    if (current != null && DownloadState.fromDb(current.state) == DownloadState.DOWNLOADING) {
+                        downloadDao.updateState(
+                            chapterId = chapterId,
+                            state = DownloadState.QUEUED.dbValue,
+                            errorMessage = null,
+                            updatedAt = nowMillis(),
+                        )
+                    }
                 }
                 throw e
             }
@@ -649,8 +677,16 @@ class DownloadRepository(
             localCbzFile = built.archiveFile,
         )
 
+        // Guard against a pause/cancel arriving while SAF was copying the CBZ.
+        val afterPublish = downloadDao.getByChapterId(chapterId)
+        if (afterPublish == null || DownloadState.fromDb(afterPublish.state) != DownloadState.DOWNLOADING) {
+            storage.deleteDocument(published.documentUri)
+            if (afterPublish == null) storage.deleteStaging(chapterId)
+            return
+        }
+
         downloadDao.upsert(
-            stillDownloading.copy(
+            afterPublish.copy(
                 relativePath = published.relativePath,
                 documentUri = published.documentUri,
                 sizeBytes = published.sizeBytes,

@@ -425,7 +425,8 @@ fun ReaderScreen(
                         .pointerInput(mode) {
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
-                                var localZoom = latestZoom
+                                val startZoom = latestZoom
+                                var localZoom = startZoom
                                 do {
                                     val event = awaitPointerEvent(PointerEventPass.Initial)
                                     val pressedCount = event.changes.count { it.pressed }
@@ -460,7 +461,9 @@ fun ReaderScreen(
                                         }
                                     }
                                 } while (event.changes.any { it.pressed })
-                                scope.launch { preferencesRepository.setZoom(zoom) }
+                                if (kotlin.math.abs(localZoom - startZoom) > 0.01f) {
+                                    scope.launch { preferencesRepository.setZoom(localZoom) }
+                                }
                             }
                         }
 

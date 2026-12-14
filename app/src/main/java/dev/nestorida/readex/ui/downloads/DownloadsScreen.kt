@@ -68,7 +68,9 @@ import dev.nestorida.readex.ui.components.EditorialCard
 import dev.nestorida.readex.ui.components.EmptyStateBox
 import dev.nestorida.readex.ui.security.AppLockGuard
 import dev.nestorida.readex.ui.theme.ReadexColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun DownloadsScreen(
@@ -86,6 +88,7 @@ fun DownloadsScreen(
     val scope = rememberCoroutineScope()
 
     var folderCheckTick by remember { mutableIntStateOf(0) }
+    var folderAccess by remember { mutableStateOf<FolderAccessState>(FolderAccessState.NotConfigured) }
     var confirmDeleteAllRead by remember { mutableStateOf(false) }
     var pendingDeleteItem by remember { mutableStateOf<DownloadItem?>(null) }
 
@@ -94,9 +97,16 @@ fun DownloadsScreen(
         folderCheckTick++
     }
 
+    LaunchedEffect(preferences.storageFolderUri, folderCheckTick) {
+        folderAccess = withContext(Dispatchers.IO) {
+            downloadRepository.checkFolderAccess(preferences.storageFolderUri)
+        }
+    }
+
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
+        AppLockGuard.clearSuppression()
         if (uri != null) {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             runCatching { context.contentResolver.takePersistableUriPermission(uri, flags) }
@@ -106,10 +116,6 @@ fun DownloadsScreen(
                 folderCheckTick++
             }
         }
-    }
-
-    val folderAccess = remember(preferences.storageFolderUri, folderCheckTick) {
-        downloadRepository.checkFolderAccess(preferences.storageFolderUri)
     }
 
     val completedItems = remember(downloads) {
@@ -191,7 +197,7 @@ fun DownloadsScreen(
                     color = ReadexColors.AccentSoft,
                 )
 
-                when (folderAccess) {
+                when (val access = folderAccess) {
                     FolderAccessState.NotConfigured -> {
                         Spacer(Modifier.height(10.dp))
                         StorageNoticeBanner(
@@ -201,7 +207,7 @@ fun DownloadsScreen(
                     is FolderAccessState.PermissionLost -> {
                         Spacer(Modifier.height(10.dp))
                         StorageNoticeBanner(
-                            text = "Folder permission was lost for ${folderAccess.displayPath}. Choose the folder again to resume downloads.",
+                            text = "Folder permission was lost for ${access.displayPath}. Choose the folder again to resume downloads.",
                         )
                     }
                     is FolderAccessState.Ready -> Unit

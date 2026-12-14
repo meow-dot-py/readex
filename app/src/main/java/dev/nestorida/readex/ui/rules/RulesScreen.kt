@@ -23,7 +23,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -255,6 +259,8 @@ fun RulesScreen(
                 )
                 HorizontalDivider(color = ReadexColors.Border)
                 Spacer(Modifier.height(10.dp))
+                val committedQuota = preferences.storageQuotaMb.toFloat().coerceIn(50f, 2000f)
+                var sliderQuota by remember(committedQuota) { mutableFloatStateOf(committedQuota) }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -262,15 +268,18 @@ fun RulesScreen(
                 ) {
                     Text("Storage limit", style = MaterialTheme.typography.titleSmall, color = ReadexColors.Ink)
                     Text(
-                        text = "${preferences.storageQuotaMb} MB",
+                        text = "${((sliderQuota / 50f).roundToInt() * 50)} MB",
                         style = MaterialTheme.typography.labelLarge,
                         color = ReadexColors.AccentSoft,
                     )
                 }
                 Slider(
-                    value = preferences.storageQuotaMb.toFloat(),
+                    value = sliderQuota,
                     onValueChange = { value ->
-                        val snapped = (value / 50f).roundToInt() * 50
+                        sliderQuota = ((value / 50f).roundToInt() * 50).toFloat()
+                    },
+                    onValueChangeFinished = {
+                        val snapped = (sliderQuota / 50f).roundToInt() * 50
                         scope.launch { preferencesRepository.setStorageQuotaMb(snapped) }
                     },
                     valueRange = 50f..2000f,

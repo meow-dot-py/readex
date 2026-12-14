@@ -5,7 +5,9 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import dev.nestorida.readex.domain.rules.CbzLocation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -29,6 +31,7 @@ data class PublishedCbz(
 interface DownloadStorage {
     fun stagingDirFor(chapterId: String): File
     fun deleteStaging(chapterId: String)
+    fun deleteReaderCache(chapterId: String) = Unit
     fun cleanupOrphanStaging(activeChapterIds: Set<String>)
     fun checkFolderAccess(treeUriString: String): FolderAccessState
     suspend fun publishCbz(treeUriString: String, location: CbzLocation, localCbzFile: File): PublishedCbz
@@ -41,6 +44,7 @@ interface DownloadStorage {
 class SafDownloadStorage(context: Context) : DownloadStorage {
     private val appContext = context.applicationContext
     private val stagingRoot = File(appContext.cacheDir, "download_staging").apply { mkdirs() }
+    private val readerCacheRoot = File(appContext.cacheDir, "cbz_reader")
 
     override fun stagingDirFor(chapterId: String): File {
         val safeId = chapterId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
@@ -50,6 +54,11 @@ class SafDownloadStorage(context: Context) : DownloadStorage {
     override fun deleteStaging(chapterId: String) {
         val safeId = chapterId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
         runCatching { File(stagingRoot, safeId).deleteRecursively() }
+    }
+
+    override fun deleteReaderCache(chapterId: String) {
+        val safeId = chapterId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        runCatching { File(readerCacheRoot, safeId).deleteRecursively() }
     }
 
     override fun cleanupOrphanStaging(activeChapterIds: Set<String>) {
@@ -104,8 +113,9 @@ class SafDownloadStorage(context: Context) : DownloadStorage {
             runCatching { existing.delete() }
         }
 
+        // Use generic octet-stream for temp doc so providers do not auto-append `.cbz` to `.tmp-xxxx`.
         val tempName = ".${location.fileName}.tmp-${UUID.randomUUID().toString().take(8)}"
-        val tempDoc = mangaDir.createFile(MIME_CBZ, tempName)
+        val tempDoc = mangaDir.createFile("application/octet-stream", tempName)
             ?: throw IOException("Could not create file inside download folder.")
 
         var written = 0L
@@ -116,6 +126,7 @@ class SafDownloadStorage(context: Context) : DownloadStorage {
                 FileInputStream(localCbzFile).use { input ->
                     val buffer = ByteArray(64 * 1024)
                     while (true) {
+                        coroutineContext.ensureActive()
                         val read = input.read(buffer)
                         if (read <= 0) break
                         output.write(buffer, 0, read)
@@ -129,6 +140,7 @@ class SafDownloadStorage(context: Context) : DownloadStorage {
                 throw IOException("Incomplete write to download folder ($written / ${localCbzFile.length()} bytes).")
             }
 
+            coroutineContext.ensureActive()
             // Atomically rename temp document to final .cbz name.
             val finalUri = renameSafDocument(tempDoc.uri, location.fileName)
                 ?: fallbackCopyToFinal(mangaDir, location.fileName, tempDoc)
@@ -144,6 +156,9 @@ class SafDownloadStorage(context: Context) : DownloadStorage {
                 relativePath = location.relativePath,
                 sizeBytes = written,
             )
+        } catch (e: CancellationException) {
+            runCatching { tempDoc.delete() }
+            throw e
         } catch (e: Exception) {
             runCatching { tempDoc.delete() }
             throw if (e is IOException) e else IOException("Failed to publish CBZ to folder.", e)

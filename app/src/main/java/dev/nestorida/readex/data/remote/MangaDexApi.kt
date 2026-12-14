@@ -1,15 +1,21 @@
 package dev.nestorida.readex.data.remote
 
 import dev.nestorida.readex.BuildConfig
+import dev.nestorida.readex.domain.model.AuthorProfile
+import dev.nestorida.readex.domain.model.CatalogFilter
 import dev.nestorida.readex.domain.model.CatalogSort
 import dev.nestorida.readex.domain.model.Chapter
 import dev.nestorida.readex.domain.model.ChapterManifest
 import dev.nestorida.readex.domain.model.ContentRating
+import dev.nestorida.readex.domain.model.CreatorRef
 import dev.nestorida.readex.domain.model.CustomList
 import dev.nestorida.readex.domain.model.Manga
 import dev.nestorida.readex.domain.model.MangaTag
 import dev.nestorida.readex.domain.model.ReadingLanguage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -83,31 +89,45 @@ class MangaDexApi(
             httpClient
         }
 
-        client.newCall(requestBuilder.build()).execute().use { response ->
-            val code = response.code
-            val bodyString = response.body?.string().orEmpty()
-            if (code !in 200..299) {
-                throw RemoteApiException(
-                    statusCode = code,
-                    retryAfterSeconds = response.header("Retry-After")?.toLongOrNull(),
-                    apiDetail = OAuthErrorMapper.extractApiDetail(bodyString),
-                )
+        val call = client.newCall(requestBuilder.build())
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { response ->
+                val code = response.code
+                val bodyString = response.body?.string().orEmpty()
+                if (code !in 200..299) {
+                    throw RemoteApiException(
+                        statusCode = code,
+                        retryAfterSeconds = response.header("Retry-After")?.toLongOrNull(),
+                        apiDetail = OAuthErrorMapper.extractApiDetail(bodyString),
+                    )
+                }
+                if (T::class == Unit::class) {
+                    @Suppress("UNCHECKED_CAST")
+                    return@withContext Unit as T
+                }
+                json.decodeFromString<T>(bodyString)
             }
-            if (T::class == Unit::class) {
-                @Suppress("UNCHECKED_CAST")
-                return@withContext Unit as T
-            }
-            json.decodeFromString<T>(bodyString)
+        } catch (e: IOException) {
+            if (call.isCanceled()) throw CancellationException("API call cancelled", e)
+            throw e
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
-    suspend fun getGenres(): List<MangaTag> {
+    suspend fun getAllTags(): List<MangaTag> {
         val response: TagListResponse = executeJson("/manga/tag")
         return response.data
             .map(MangaDexMappers::toTag)
-            .filter { it.group == "genre" && it.name.isNotBlank() }
-            .sortedBy { it.name }
+            .filter { it.name.isNotBlank() }
+            .sortedWith(compareBy<MangaTag> { groupOrder(it.group) }.thenBy { it.name.lowercase() })
     }
+
+    suspend fun getGenres(): List<MangaTag> =
+        getAllTags().filter { it.group == "genre" }
 
     suspend fun browseManga(
         query: String,
@@ -117,45 +137,125 @@ class MangaDexApi(
         languages: Collection<ReadingLanguage>,
         contentRatings: Set<ContentRating>,
         genreTagId: String? = null,
+    ): PagedResult<Manga> = browseManga(
+        filter = CatalogFilter(
+            titleQuery = query,
+            sort = sort,
+            includedTagIds = if (!genreTagId.isNullOrBlank()) setOf(genreTagId) else emptySet(),
+            translatedLanguages = languages.toSet(),
+            contentRatings = contentRatings,
+        ),
+        defaultLanguages = languages,
+        defaultContentRatings = contentRatings,
+        offset = offset,
+        limit = limit,
+    )
+
+    suspend fun browseManga(
+        filter: CatalogFilter,
+        defaultLanguages: Collection<ReadingLanguage>,
+        defaultContentRatings: Set<ContentRating>,
+        offset: Int,
+        limit: Int = 20,
+        applyLanguageFilter: Boolean = true,
     ): PagedResult<Manga> {
         val params = mutableListOf(
             "limit" to limit.toString(),
             "offset" to offset.toString(),
             "includes[]" to "cover_art",
             "includes[]" to "author",
+            "includes[]" to "artist",
         )
-        ContentRating.sanitize(contentRatings).forEach { rating ->
+        val effectiveRatings = filter.contentRatings.ifEmpty { defaultContentRatings }
+        ContentRating.sanitize(effectiveRatings).forEach { rating ->
             params += "contentRating[]" to rating.apiValue
         }
-        languages.ifEmpty { ReadingLanguage.defaultEnabled }.forEach { lang ->
-            params += "availableTranslatedLanguage[]" to lang.apiCode
-        }
-        if (!genreTagId.isNullOrBlank()) {
-            params += "includedTags[]" to genreTagId
-        }
-        if (query.isNotBlank()) {
-            params += "title" to query.trim()
-        } else {
-            val orderKey = when (sort) {
-                CatalogSort.POPULAR -> "order[followedCount]"
-                CatalogSort.RECENTLY_UPDATED -> "order[latestUploadedChapter]"
+        if (applyLanguageFilter) {
+            val effectiveLanguages = filter.translatedLanguages.ifEmpty { defaultLanguages }
+                .ifEmpty { ReadingLanguage.defaultEnabled }
+            effectiveLanguages.forEach { lang ->
+                params += "availableTranslatedLanguage[]" to lang.apiCode
             }
-            params += orderKey to "desc"
         }
+        if (filter.includedTagIds.isNotEmpty()) {
+            filter.includedTagIds.forEach { tagId -> params += "includedTags[]" to tagId }
+            params += "includedTagsMode" to filter.includedTagsMode.apiValue
+        }
+        if (filter.excludedTagIds.isNotEmpty()) {
+            filter.excludedTagIds.forEach { tagId -> params += "excludedTags[]" to tagId }
+            params += "excludedTagsMode" to filter.excludedTagsMode.apiValue
+        }
+        filter.statuses.forEach { st -> params += "status[]" to st.apiValue }
+        filter.demographics.forEach { demo -> params += "publicationDemographic[]" to demo.apiValue }
+        filter.originalLanguages.forEach { orig -> params += "originalLanguage[]" to orig.apiCode }
+        filter.year?.let { params += "year" to it.toString() }
+        if (filter.hasAvailableChapters) {
+            params += "hasAvailableChapters" to "true"
+        }
+        filter.authorOrArtistId?.takeIf { it.isNotBlank() }?.let {
+            params += "authorOrArtist" to it
+        }
+        filter.authorIds.forEach { id -> params += "authors[]" to id }
+        filter.artistIds.forEach { id -> params += "artists[]" to id }
+
+        val cleanTitle = filter.titleQuery.trim()
+        if (cleanTitle.isNotBlank()) {
+            params += "title" to cleanTitle
+        }
+
+        val effectiveSort = if (filter.sort == CatalogSort.RELEVANCE && cleanTitle.isBlank()) {
+            CatalogSort.POPULAR
+        } else {
+            filter.sort
+        }
+        params += effectiveSort.orderKey to effectiveSort.orderDir
 
         val response: MangaListResponse = executeJson("/manga", params)
         val items = response.data.mapNotNull(MangaDexMappers::toManga)
-        val hasMore = offset + response.data.size < response.total && response.data.isNotEmpty()
+        val nextOffset = offset + response.data.size
+        val hasMore = nextOffset < minOf(response.total, MAX_MANGADEX_OFFSET) && response.data.isNotEmpty()
         return PagedResult(items = items, total = response.total, hasMore = hasMore)
     }
 
     suspend fun getMangaDetail(mangaId: String): Manga {
         val response: MangaSingleResponse = executeJson(
             path = "/manga/$mangaId",
-            params = listOf("includes[]" to "cover_art", "includes[]" to "author"),
+            params = listOf(
+                "includes[]" to "cover_art",
+                "includes[]" to "author",
+                "includes[]" to "artist",
+                "includes[]" to "artist",
+            ),
         )
         return MangaDexMappers.toManga(response.data)
             ?: throw IOException("This title is excluded by Readex content policy.")
+    }
+
+    suspend fun searchAuthors(name: String, limit: Int = 25): List<CreatorRef> {
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) return emptyList()
+        // Omit order[name]=asc so MangaDex returns relevance-ordered matches (e.g. "Oda" -> Eiichiro Oda).
+        val response: AuthorListResponse = executeJson(
+            path = "/author",
+            params = listOf(
+                "name" to trimmed,
+                "limit" to limit.coerceIn(1, 50).toString(),
+            ),
+        )
+        return response.data.map(MangaDexMappers::toAuthorRef)
+    }
+
+    suspend fun getAuthorProfile(authorId: String): AuthorProfile {
+        val response: AuthorSingleResponse = executeJson("/author/$authorId")
+        return MangaDexMappers.toAuthorProfile(response.data)
+    }
+
+    private fun groupOrder(group: String): Int = when (group.lowercase()) {
+        "genre" -> 0
+        "theme" -> 1
+        "format" -> 2
+        "content" -> 3
+        else -> 4
     }
 
     suspend fun getChapters(
@@ -180,7 +280,8 @@ class MangaDexApi(
         }
         val response: ChapterFeedResponse = executeJson("/manga/$mangaId/feed", params)
         val chapters = response.data.map { MangaDexMappers.toChapter(mangaId, it) }
-        val hasMore = offset + response.data.size < response.total && response.data.isNotEmpty()
+        val nextOffset = offset + response.data.size
+        val hasMore = nextOffset < minOf(response.total, MAX_MANGADEX_OFFSET) && response.data.isNotEmpty()
         return PagedResult(items = chapters, total = response.total, hasMore = hasMore)
     }
 
@@ -269,6 +370,7 @@ class MangaDexApi(
                     "offset" to offset.toString(),
                     "includes[]" to "cover_art",
                     "includes[]" to "author",
+                    "includes[]" to "artist",
                 ),
                 accessToken = accessToken,
             )
@@ -301,6 +403,7 @@ class MangaDexApi(
                 "limit" to "100",
                 "includes[]" to "cover_art",
                 "includes[]" to "author",
+                "includes[]" to "artist",
             )
             batch.forEach { params += "ids[]" to it }
             // Always allow all non-pornographic ratings when hydrating user's library titles.
@@ -340,6 +443,7 @@ class MangaDexApi(
     }
 
     companion object {
+        private const val MAX_MANGADEX_OFFSET = 10_000
         const val DEFAULT_API_BASE = "https://api.mangadex.org"
         const val DEFAULT_AUTH_URL = "https://auth.mangadex.org/realms/mangadex/protocol/openid-connect/token"
         val USER_AGENT = "Readex/${BuildConfig.VERSION_NAME} (personal Android reader)"

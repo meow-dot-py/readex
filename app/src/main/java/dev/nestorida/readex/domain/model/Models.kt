@@ -94,9 +94,140 @@ enum class PageFit(val id: String, val label: String) {
     }
 }
 
-enum class CatalogSort(val label: String) {
-    POPULAR("Popular"),
-    RECENTLY_UPDATED("Recently updated"),
+enum class CatalogSort(
+    val label: String,
+    val orderKey: String,
+    val orderDir: String,
+) {
+    POPULAR("Popular", "order[followedCount]", "desc"),
+    RECENTLY_UPDATED("Recently updated", "order[latestUploadedChapter]", "desc"),
+    RELEVANCE("Relevance", "order[relevance]", "desc"),
+    HIGHEST_RATED("Highest rated", "order[rating]", "desc"),
+    NEWEST_ADDED("Newest added", "order[createdAt]", "desc"),
+    YEAR_DESC("Release year", "order[year]", "desc"),
+    TITLE_ASC("Title A–Z", "order[title]", "asc");
+
+    companion object {
+        fun fromKeyword(raw: String): CatalogSort? = when (raw.trim().lowercase()) {
+            "popular", "follows", "followed" -> POPULAR
+            "updated", "recent", "latest" -> RECENTLY_UPDATED
+            "relevance", "relevant" -> RELEVANCE
+            "rating", "rated", "top" -> HIGHEST_RATED
+            "newest", "created", "new" -> NEWEST_ADDED
+            "year" -> YEAR_DESC
+            "title", "az", "alpha" -> TITLE_ASC
+            else -> null
+        }
+    }
+}
+
+enum class PublicationStatus(val apiValue: String, val label: String) {
+    ONGOING("ongoing", "Ongoing"),
+    COMPLETED("completed", "Completed"),
+    HIATUS("hiatus", "Hiatus"),
+    CANCELLED("cancelled", "Cancelled");
+
+    companion object {
+        fun fromApi(raw: String?): PublicationStatus? =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+enum class PublicationDemographic(val apiValue: String, val label: String) {
+    SHOUNEN("shounen", "Shounen"),
+    SHOUJO("shoujo", "Shoujo"),
+    SEINEN("seinen", "Seinen"),
+    JOSEI("josei", "Josei"),
+    NONE("none", "None");
+
+    companion object {
+        fun fromApi(raw: String?): PublicationDemographic? =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+enum class OriginalLanguage(val apiCode: String, val label: String, val shortLabel: String) {
+    JAPANESE("ja", "Japanese (Manga)", "JP"),
+    KOREAN("ko", "Korean (Manhwa)", "KR"),
+    CHINESE("zh", "Chinese (Manhua)", "ZH"),
+    CHINESE_HK("zh-hk", "Chinese HK", "ZH-HK"),
+    ENGLISH("en", "English", "EN"),
+    SPANISH("es", "Spanish", "ES");
+
+    companion object {
+        fun fromApi(raw: String?): OriginalLanguage? = when (raw?.trim()?.lowercase()) {
+            "ja", "jp", "japanese", "manga" -> JAPANESE
+            "ko", "kr", "korean", "manhwa" -> KOREAN
+            "zh", "cn", "chinese", "manhua" -> CHINESE
+            "zh-hk", "hk" -> CHINESE_HK
+            "en", "english" -> ENGLISH
+            "es", "spanish" -> SPANISH
+            else -> null
+        }
+    }
+}
+
+enum class TagCombineMode(val apiValue: String, val label: String) {
+    AND("AND", "AND"),
+    OR("OR", "OR");
+
+    companion object {
+        fun fromApi(raw: String?): TagCombineMode? =
+            entries.firstOrNull { it.apiValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
+data class CreatorRef(
+    val id: String,
+    val name: String,
+)
+
+data class AuthorLink(
+    val label: String,
+    val url: String,
+)
+
+data class AuthorProfile(
+    val id: String,
+    val name: String,
+    val biography: String,
+    val links: List<AuthorLink>,
+)
+
+data class CatalogFilter(
+    val titleQuery: String = "",
+    val sort: CatalogSort = CatalogSort.POPULAR,
+    val includedTagIds: Set<String> = emptySet(),
+    val includedTagsMode: TagCombineMode = TagCombineMode.AND,
+    val excludedTagIds: Set<String> = emptySet(),
+    val excludedTagsMode: TagCombineMode = TagCombineMode.OR,
+    val statuses: Set<PublicationStatus> = emptySet(),
+    val demographics: Set<PublicationDemographic> = emptySet(),
+    val originalLanguages: Set<OriginalLanguage> = emptySet(),
+    val translatedLanguages: Set<ReadingLanguage> = emptySet(),
+    val contentRatings: Set<ContentRating> = emptySet(),
+    val year: Int? = null,
+    val hasAvailableChapters: Boolean = false,
+    val authorIds: Set<String> = emptySet(),
+    val artistIds: Set<String> = emptySet(),
+    val authorOrArtistId: String? = null,
+) {
+    val activeFilterCount: Int
+        get() = includedTagIds.size +
+            excludedTagIds.size +
+            statuses.size +
+            demographics.size +
+            originalLanguages.size +
+            translatedLanguages.size +
+            contentRatings.size +
+            (if (year != null) 1 else 0) +
+            (if (hasAvailableChapters) 1 else 0) +
+            authorIds.size +
+            artistIds.size +
+            (if (!authorOrArtistId.isNullOrBlank()) 1 else 0)
+
+    val hasNonDefaultFilters: Boolean
+        get() = activeFilterCount > 0 || sort != CatalogSort.POPULAR
 }
 
 data class MangaTag(
@@ -115,6 +246,9 @@ data class Manga(
     val year: Int? = null,
     val author: String = "",
     val tags: List<String> = emptyList(),
+    val authors: List<CreatorRef> = emptyList(),
+    val artists: List<CreatorRef> = emptyList(),
+    val tagItems: List<MangaTag> = emptyList(),
 )
 
 data class Chapter(
