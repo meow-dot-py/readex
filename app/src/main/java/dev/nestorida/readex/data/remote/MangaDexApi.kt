@@ -285,6 +285,37 @@ class MangaDexApi(
         return PagedResult(items = chapters, total = response.total, hasMore = hasMore)
     }
 
+    /**
+     * Queries MangaDex directly for chapter `targetChapter` (N + 1) and `targetChapter + 1` (N + 2)
+     * in a single call, working even on 1,000+ chapter series where `/feed` page 1 wouldn't contain N + 1.
+     */
+    suspend fun findNextChapterCandidates(
+        mangaId: String,
+        targetChapter: Int,
+        languages: Collection<ReadingLanguage>,
+        contentRatings: Set<ContentRating>,
+    ): List<Chapter> {
+        val params = mutableListOf(
+            "manga" to mangaId,
+            "chapter[]" to targetChapter.toString(),
+            "chapter[]" to (targetChapter + 1).toString(),
+            "limit" to "40",
+            "includeEmptyPages" to "0",
+            "includeFuturePublishAt" to "0",
+            "includeExternalUrl" to "0",
+            "order[readableAt]" to "asc",
+            "includes[]" to "scanlation_group",
+        )
+        ContentRating.sanitize(contentRatings).forEach { rating ->
+            params += "contentRating[]" to rating.apiValue
+        }
+        languages.ifEmpty { ReadingLanguage.defaultEnabled }.forEach { lang ->
+            params += "translatedLanguage[]" to lang.apiCode
+        }
+        val response: ChapterFeedResponse = executeJson("/chapter", params)
+        return response.data.map { MangaDexMappers.toChapter(mangaId, it) }
+    }
+
     suspend fun getChapterManifest(chapterId: String): ChapterManifest {
         val response: AtHomeResponse = executeJson(
             path = "/at-home/server/$chapterId",

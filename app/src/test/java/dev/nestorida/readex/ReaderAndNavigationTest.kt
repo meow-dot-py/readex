@@ -136,7 +136,11 @@ class ReaderAndNavigationTest {
         override suspend fun isTombstoned(chapterId: String): Boolean = false
         override suspend fun getAllTombstoneIds(): List<String> = emptyList()
         override fun observeRule(mangaId: String): Flow<SeriesRuleEntity?> = flowOf(null)
+        override suspend fun getRule(mangaId: String): SeriesRuleEntity? = null
+        override suspend fun getEnabledRules(): List<SeriesRuleEntity> = emptyList()
+        override fun observeEnabledRules(): Flow<List<SeriesRuleEntity>> = flowOf(emptyList())
         override suspend fun upsertRule(rule: SeriesRuleEntity) = Unit
+        override suspend fun deleteRule(mangaId: String) = Unit
     }
 
     private class FileStorage(private val root: File) : DownloadStorage {

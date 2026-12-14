@@ -129,6 +129,12 @@ class DatabaseMigrationInstrumentationTest {
                     ('ch-dl', 'm-1', 'Berserk', 'Ch. 1', 'en', 'Readex/Berserk/Ch 001 [EN].cbz', NULL, 1024, 12, 'QUEUED', 2000)
                     """.trimIndent(),
                 )
+                db.execSQL(
+                    """
+                    INSERT INTO series_rule VALUES
+                    ('m-1', 1, 60.0, 'ch-60', NULL, 3000)
+                    """.trimIndent(),
+                )
             }
 
             override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
@@ -136,7 +142,7 @@ class DatabaseMigrationInstrumentationTest {
         helper.writableDatabase.close()
 
         val migrated = Room.databaseBuilder(ctx, ReadexDatabase::class.java, dbName)
-            .addMigrations(ReadexDatabase.MIGRATION_1_2)
+            .addMigrations(ReadexDatabase.MIGRATION_1_2, ReadexDatabase.MIGRATION_2_3)
             .build()
         try {
             val progress = migrated.readingProgressDao().getByChapter("ch-saved")
@@ -148,6 +154,13 @@ class DatabaseMigrationInstrumentationTest {
             assertNotNull(dl)
             assertEquals(0, dl!!.downloadedPages)
             assertEquals(false, dl.isAutomatic)
+
+            val rule = migrated.downloadDao().getRule("m-1")
+            assertNotNull(rule)
+            assertEquals(true, rule!!.autoDownloadEnabled)
+            assertEquals(60.0, rule.baselineChapterNumber ?: 0.0, 0.001)
+            assertEquals(false, rule.baselineIsManual)
+            assertEquals(0L, rule.lastCheckedAt)
         } finally {
             migrated.close()
             ctx.deleteDatabase(dbName)

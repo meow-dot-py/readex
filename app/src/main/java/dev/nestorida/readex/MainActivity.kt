@@ -1,5 +1,6 @@
 package dev.nestorida.readex
 
+import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
 import android.widget.Toast
@@ -58,10 +59,15 @@ import dev.nestorida.readex.ui.security.BiometricAuthHelper
 import dev.nestorida.readex.ui.security.WindowPrivacyHelper
 import dev.nestorida.readex.ui.theme.ReadexColors
 import dev.nestorida.readex.ui.theme.ReadexTheme
+import dev.nestorida.readex.worker.NotificationHelper
+import dev.nestorida.readex.worker.ReleaseCheckWorker
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
+    private val pendingNotificationChapter = MutableStateFlow<ReaderLaunchArgs?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Apply screen privacy before the first frame so Recents/captures never catch a cold-start flash.
@@ -70,12 +76,29 @@ class MainActivity : FragmentActivity() {
             statusBarStyle = SystemBarStyle.dark(ReadexColors.Paper.toArgb()),
             navigationBarStyle = SystemBarStyle.dark(ReadexColors.Paper.toArgb()),
         )
+        consumeNotificationIntent(intent)
         val container = (application as ReadexApp).container
         setContent {
             ReadexTheme {
-                ReadexRoot(container)
+                ReadexRoot(
+                    container = container,
+                    pendingNotificationFlow = pendingNotificationChapter,
+                    onNotificationConsumed = { pendingNotificationChapter.value = null },
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeNotificationIntent(intent)
+    }
+
+    private fun consumeNotificationIntent(intent: Intent?) {
+        val args = NotificationHelper.extractReaderArgs(intent) ?: return
+        NotificationHelper.clearReaderExtras(intent)
+        pendingNotificationChapter.value = args
     }
 }
 
@@ -111,7 +134,11 @@ internal sealed interface DetailRoute {
 }
 
 @Composable
-private fun ReadexRoot(container: AppContainer) {
+private fun ReadexRoot(
+    container: AppContainer,
+    pendingNotificationFlow: MutableStateFlow<ReaderLaunchArgs?>,
+    onNotificationConsumed: () -> Unit,
+) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -126,6 +153,7 @@ private fun ReadexRoot(container: AppContainer) {
     var lockError by remember { mutableStateOf<String?>(null) }
     var promptInFlight by remember { mutableStateOf(false) }
     var lastBackgroundElapsed by remember { mutableStateOf<Long?>(null) }
+    var isResumed by remember { mutableStateOf(false) }
 
     fun triggerBiometricUnlock() {
         val host = activity ?: return
@@ -181,7 +209,14 @@ private fun ReadexRoot(container: AppContainer) {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isResumed = true
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isResumed = false
+                }
                 Lifecycle.Event.ON_STOP -> {
+                    isResumed = false
                     promptInFlight = false
                     lastBackgroundElapsed = SystemClock.elapsedRealtime()
                 }
@@ -205,8 +240,10 @@ private fun ReadexRoot(container: AppContainer) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Hold a neutral dark frame until DataStore delivers initial preferences (~5ms) so locked content never flashes.
-    if (loadedPreferences == null) {
+    // Hold a neutral dark frame until DataStore delivers initial preferences AND lock state is initialized
+    // so cold-starting with App Lock enabled never flashes 1 frame of unlocked UI.
+    val waitingForLockInit = loadedPreferences == null || (loadedPreferences!!.appLockEnabled && !lockInitialized)
+    if (waitingForLockInit) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -220,6 +257,8 @@ private fun ReadexRoot(container: AppContainer) {
     val latestProgress by container.readerRepository.observeLatestProgress().collectAsState(initial = null)
     val downloadedBytes by container.downloadRepository.observeCompletedBytes().collectAsState(initial = 0L)
     val downloadItems by container.downloadRepository.observeAllDownloads().collectAsState(initial = emptyList())
+    val enabledRules by container.automationRepository.observeEnabledRules().collectAsState(initial = emptyList())
+    val pendingNotificationArgs by pendingNotificationFlow.collectAsState()
     val readChapterIds by remember(identity?.id) {
         container.downloadRepository.observeReadChapterIds(identity?.id)
     }.collectAsState(initial = emptySet())
@@ -231,6 +270,11 @@ private fun ReadexRoot(container: AppContainer) {
     LaunchedEffect(Unit) {
         container.accountRepository.initialize()
         container.downloadRepository.reconcileStorage()
+        runCatching { container.automationRepository.checkAllEnabledSeries(force = false) }
+    }
+
+    LaunchedEffect(preferences.autoDownloadNextChapter) {
+        ReleaseCheckWorker.syncSchedule(context, enabled = preferences.autoDownloadNextChapter)
     }
 
     LaunchedEffect(identity?.id) {
@@ -255,6 +299,15 @@ private fun ReadexRoot(container: AppContainer) {
         mutableStateOf<List<DetailRoute>>(emptyList())
     }
     var activeReader by remember { mutableStateOf<ReaderLaunchArgs?>(null) }
+
+    // Open chapter from tapped notification only after lock state is initialized, resumed, and unlocked.
+    LaunchedEffect(pendingNotificationArgs, lockInitialized, isLocked, isResumed) {
+        val target = pendingNotificationArgs ?: return@LaunchedEffect
+        if (lockInitialized && !isLocked && isResumed) {
+            activeReader = target
+            onNotificationConsumed()
+        }
+    }
 
     fun pushSeries(mangaId: String, preview: Manga? = null) {
         detailStack = detailStack + DetailRoute.Series(mangaId = mangaId, preview = preview)
@@ -353,6 +406,8 @@ private fun ReadexRoot(container: AppContainer) {
                         preferences = preferences,
                         preferencesRepository = container.preferencesRepository,
                         downloadRepository = container.downloadRepository,
+                        automationRepository = container.automationRepository,
+                        trackedSeriesCount = enabledRules.size,
                         downloads = downloadItems,
                         readChapterIds = readChapterIds,
                         ownerId = identity?.id,
@@ -381,6 +436,7 @@ private fun ReadexRoot(container: AppContainer) {
                                 mangaTitle = item.mangaTitle,
                                 coverUrl = item.coverUrl,
                                 chapterLabel = item.chapterLabel,
+                                chapterNumber = item.chapterNumber,
                                 languageCode = item.languageCode,
                                 scanlationGroup = item.scanlationGroup,
                                 siblingChapters = offlineSiblings,
@@ -413,6 +469,7 @@ private fun ReadexRoot(container: AppContainer) {
                             catalogRepository = container.catalogRepository,
                             accountRepository = container.accountRepository,
                             downloadRepository = container.downloadRepository,
+                            automationRepository = container.automationRepository,
                             onBack = { popDetail() },
                             onOpenAuthor = { creator -> pushAuthor(creator) },
                             onOpenTag = { tag ->
@@ -427,6 +484,7 @@ private fun ReadexRoot(container: AppContainer) {
                                     mangaTitle = manga.title,
                                     coverUrl = manga.coverUrl,
                                     chapterLabel = chapter.displayLabel,
+                                    chapterNumber = chapter.chapter,
                                     languageCode = chapter.languageCode,
                                     scanlationGroup = chapter.scanlationGroup,
                                     siblingChapters = siblings,
@@ -459,12 +517,28 @@ private fun ReadexRoot(container: AppContainer) {
                     activeReader = readerArgs.copy(
                         chapterId = target.id,
                         chapterLabel = target.displayLabel,
+                        chapterNumber = target.chapter,
                         languageCode = target.languageCode,
                         scanlationGroup = target.scanlationGroup,
                         startAtBeginning = true,
                     )
                 },
                 onFinishChapter = { chapterId, mangaId, exitReader ->
+                    val finishedNumber = readerArgs.chapterNumber
+                    val finishedLabel = readerArgs.chapterLabel
+                    scope.launch {
+                        runCatching {
+                            val resolvedMangaId = mangaId.ifBlank {
+                                container.readerRepository.resolveParentMangaId(chapterId)
+                            }
+                            container.automationRepository.onChapterFinished(
+                                mangaId = resolvedMangaId,
+                                chapterNumber = finishedNumber,
+                                chapterLabelFallback = finishedLabel,
+                                chapterId = chapterId,
+                            )
+                        }
+                    }
                     val owner = identity
                     if (owner != null) {
                         scope.launch {

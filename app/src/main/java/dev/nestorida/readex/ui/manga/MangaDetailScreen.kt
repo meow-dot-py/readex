@@ -1,7 +1,9 @@
 package dev.nestorida.readex.ui.manga
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,6 +32,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -41,6 +44,8 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PauseCircleOutline
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -52,7 +57,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -69,12 +78,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.nestorida.readex.data.local.prefs.UserPreferencesRepository
 import dev.nestorida.readex.data.repository.AccountRepository
+import dev.nestorida.readex.data.repository.AutomationRepository
 import dev.nestorida.readex.data.repository.CatalogRepository
 import dev.nestorida.readex.data.repository.DownloadRepository
+import dev.nestorida.readex.data.repository.EnableRuleResult
 import dev.nestorida.readex.data.repository.EnqueueDownloadResult
 import dev.nestorida.readex.domain.model.AppPreferences
 import dev.nestorida.readex.domain.model.Chapter
@@ -85,13 +97,17 @@ import dev.nestorida.readex.domain.model.Manga
 import dev.nestorida.readex.domain.model.MangaTag
 import dev.nestorida.readex.domain.model.ReadingLanguage
 import dev.nestorida.readex.domain.model.ReadingStatus
+import dev.nestorida.readex.domain.model.SeriesAutoRule
 import dev.nestorida.readex.domain.model.UserIdentity
+import dev.nestorida.readex.domain.rules.NextChapterRuleEngine
+import dev.nestorida.readex.ui.components.EditorialCard
 import dev.nestorida.readex.ui.components.EmptyStateBox
 import dev.nestorida.readex.ui.components.ErrorBanner
 import dev.nestorida.readex.ui.components.MangaCoverImage
 import dev.nestorida.readex.ui.components.TagPill
 import dev.nestorida.readex.ui.security.AppLockGuard
 import dev.nestorida.readex.ui.theme.ReadexColors
+import dev.nestorida.readex.worker.NotificationHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -106,6 +122,7 @@ fun MangaDetailScreen(
     catalogRepository: CatalogRepository,
     accountRepository: AccountRepository,
     downloadRepository: DownloadRepository,
+    automationRepository: AutomationRepository,
     onBack: () -> Unit,
     onOpenAuthor: (CreatorRef) -> Unit = {},
     onOpenTag: (MangaTag) -> Unit = {},
@@ -138,8 +155,30 @@ fun MangaDetailScreen(
     val downloadsByChapter by downloadRepository
         .observeDownloadsForManga(mangaId)
         .collectAsState(initial = emptyMap())
+    val seriesRule by automationRepository
+        .observeRule(mangaId)
+        .collectAsState(initial = null)
 
     var pendingChapterForFolder by remember(mangaId) { mutableStateOf<Chapter?>(null) }
+    var showBaselineDialog by remember(mangaId) { mutableStateOf(false) }
+    var baselinePromptReason by remember(mangaId) { mutableStateOf<String?>(null) }
+    var checkingAuto by remember(mangaId) { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        AppLockGuard.clearSuppression()
+    }
+
+    fun requestNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            preferences.notificationsEnabled &&
+            !NotificationHelper.hasNotificationPermission(context)
+        ) {
+            AppLockGuard.suppressNextResumeLock()
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     fun handleEnqueueResult(result: EnqueueDownloadResult, chapter: Chapter) {
         when (result) {
@@ -459,6 +498,65 @@ fun MangaDetailScreen(
                 }
             }
 
+            item(key = "auto-download-rule") {
+                SeriesAutomationCard(
+                    rule = seriesRule,
+                    globalEnabled = preferences.autoDownloadNextChapter,
+                    checking = checkingAuto,
+                    onToggle = { enable ->
+                        val currentManga = manga ?: Manga(id = mangaId, title = "Series", coverUrl = "")
+                        if (enable) {
+                            scope.launch {
+                                when (val res = automationRepository.enableAutoDownload(currentManga, chapters, identity?.id)) {
+                                    is EnableRuleResult.Enabled -> {
+                                        requestNotificationsIfNeeded()
+                                        Toast.makeText(
+                                            context,
+                                            "Auto-download enabled (watching for Ch. ${res.baselineChapter + 1}).",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                    is EnableRuleResult.NeedsManualBaseline -> {
+                                        baselinePromptReason = res.reason
+                                        showBaselineDialog = true
+                                    }
+                                }
+                            }
+                        } else {
+                            scope.launch { automationRepository.disableAutoDownload(mangaId) }
+                        }
+                    },
+                    onPickBaseline = {
+                        baselinePromptReason = "Choose the last chapter you finished:"
+                        showBaselineDialog = true
+                    },
+                    onCheckNow = {
+                        checkingAuto = true
+                        scope.launch {
+                            try {
+                                val summary = automationRepository.checkSingleSeries(mangaId)
+                                val msg = when {
+                                    summary.pausedGlobally -> "Automatic downloads are disabled in Rules."
+                                    summary.newlyFoundCount > 0 -> "Found the next eligible chapter."
+                                    else -> "Checked — up to date."
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Toast.makeText(
+                                    context,
+                                    e.localizedMessage ?: "Could not check MangaDex right now.",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } finally {
+                                checkingAuto = false
+                            }
+                        }
+                    },
+                )
+            }
+
             item(key = "chapter-filters") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     HorizontalDivider(color = ReadexColors.Border)
@@ -615,6 +713,210 @@ fun MangaDetailScreen(
             }
         }
     }
+
+    if (showBaselineDialog) {
+        BaselinePickerDialog(
+            reason = baselinePromptReason,
+            currentBaseline = seriesRule?.baselineChapter,
+            chapters = chapters,
+            onConfirm = { number, chapterId ->
+                showBaselineDialog = false
+                val currentManga = manga ?: Manga(id = mangaId, title = "Series", coverUrl = "")
+                requestNotificationsIfNeeded()
+                scope.launch {
+                    automationRepository.setManualBaseline(currentManga, number, chapterId)
+                    Toast.makeText(
+                        context,
+                        "Watching for Ch. ${number + 1}.",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            },
+            onDismiss = { showBaselineDialog = false },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SeriesAutomationCard(
+    rule: SeriesAutoRule?,
+    globalEnabled: Boolean,
+    checking: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onPickBaseline: () -> Unit,
+    onCheckNow: () -> Unit,
+) {
+    val active = rule?.enabled == true
+    EditorialCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Auto-download next chapter",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = ReadexColors.Ink,
+                    fontWeight = FontWeight.Bold,
+                )
+                val subtitle = when {
+                    !globalEnabled -> "Paused globally in Rules -> Automatic downloads."
+                    active && rule?.baselineChapter != null ->
+                        "Finished Ch. ${rule.baselineChapter} · Watching for Ch. ${rule.baselineChapter + 1}"
+                    else -> "Notify and queue only the next integer chapter when released."
+                }
+                Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = ReadexColors.Muted)
+            }
+            Switch(
+                checked = active,
+                onCheckedChange = onToggle,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = ReadexColors.OnAccent,
+                    checkedTrackColor = ReadexColors.Accent,
+                    uncheckedThumbColor = ReadexColors.Muted,
+                    uncheckedTrackColor = ReadexColors.SurfaceVariant,
+                ),
+            )
+        }
+        if (active) {
+            rule?.lastNote?.takeIf { it.isNotBlank() }?.let { note ->
+                Spacer(Modifier.height(6.dp))
+                Text(text = note, style = MaterialTheme.typography.bodySmall, color = ReadexColors.AccentSoft)
+            }
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onPickBaseline,
+                    shape = RoundedCornerShape(9.dp),
+                    border = BorderStroke(1.dp, ReadexColors.Border),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text("I've finished chapter…", color = ReadexColors.Ink, style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(
+                    onClick = onCheckNow,
+                    enabled = !checking && globalEnabled,
+                    shape = RoundedCornerShape(9.dp),
+                    border = BorderStroke(1.dp, ReadexColors.Border),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, tint = ReadexColors.AccentSoft, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (checking) "Checking..." else "Check now",
+                        color = ReadexColors.AccentSoft,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BaselinePickerDialog(
+    reason: String?,
+    currentBaseline: Int?,
+    chapters: List<Chapter>,
+    onConfirm: (Int, String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var input by remember(currentBaseline) { mutableStateOf(currentBaseline?.toString().orEmpty()) }
+    val integerChoices = remember(chapters) {
+        chapters
+            .mapNotNull { ch ->
+                val parsed = NextChapterRuleEngine.parseChapterNumber(ch.chapter)
+                if (parsed != null && parsed.isPureInteger) parsed.major to ch.id else null
+            }
+            .distinctBy { it.first }
+            .take(8)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ReadexColors.Card,
+        titleContentColor = ReadexColors.Ink,
+        textContentColor = ReadexColors.Muted,
+        title = { Text("I've finished chapter…") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!reason.isNullOrBlank()) {
+                    Text(reason, style = MaterialTheme.typography.bodySmall, color = ReadexColors.Muted)
+                }
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { raw -> input = raw.filter(Char::isDigit).take(5) },
+                    label = { Text("Last finished chapter number") },
+                    placeholder = { Text("e.g. 60 (or 0 to watch for Ch. 1)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = ReadexColors.Elevated,
+                        unfocusedContainerColor = ReadexColors.Elevated,
+                        focusedBorderColor = ReadexColors.AccentSoft,
+                        unfocusedBorderColor = ReadexColors.Border,
+                        focusedTextColor = ReadexColors.Ink,
+                        unfocusedTextColor = ReadexColors.Ink,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (integerChoices.isNotEmpty()) {
+                    Text("Or tap a chapter:", style = MaterialTheme.typography.labelMedium, color = ReadexColors.Muted)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        integerChoices.forEach { (num, chId) ->
+                            FilterChip(
+                                selected = input == num.toString(),
+                                onClick = { onConfirm(num, chId) },
+                                label = { Text("Ch. $num") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = ReadexColors.SurfaceVariant,
+                                    labelColor = ReadexColors.Ink,
+                                    selectedContainerColor = ReadexColors.PillActiveBg,
+                                    selectedLabelColor = ReadexColors.AccentLight,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = input == num.toString(),
+                                    borderColor = ReadexColors.Border,
+                                    selectedBorderColor = ReadexColors.PillActiveBorder,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val parsed = input.toIntOrNull()
+            TextButton(
+                onClick = {
+                    if (parsed != null) {
+                        val matchedId = integerChoices.firstOrNull { it.first == parsed }?.second
+                        onConfirm(parsed, matchedId)
+                    }
+                },
+                enabled = parsed != null,
+            ) {
+                Text("Save", color = ReadexColors.AccentSoft, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = ReadexColors.Muted)
+            }
+        },
+    )
 }
 
 @Composable

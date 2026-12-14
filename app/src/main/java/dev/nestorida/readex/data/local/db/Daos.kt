@@ -178,6 +178,18 @@ interface DownloadDao {
     @Query("SELECT * FROM series_rule WHERE mangaId = :mangaId")
     fun observeRule(mangaId: String): Flow<SeriesRuleEntity?>
 
+    @Query("SELECT * FROM series_rule WHERE mangaId = :mangaId")
+    suspend fun getRule(mangaId: String): SeriesRuleEntity?
+
+    @Query("SELECT * FROM series_rule WHERE autoDownloadEnabled = 1 ORDER BY updatedAt DESC")
+    suspend fun getEnabledRules(): List<SeriesRuleEntity>
+
+    @Query("SELECT * FROM series_rule WHERE autoDownloadEnabled = 1 ORDER BY updatedAt DESC")
+    fun observeEnabledRules(): Flow<List<SeriesRuleEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertRule(rule: SeriesRuleEntity)
+
+    @Query("DELETE FROM series_rule WHERE mangaId = :mangaId")
+    suspend fun deleteRule(mangaId: String)
 }

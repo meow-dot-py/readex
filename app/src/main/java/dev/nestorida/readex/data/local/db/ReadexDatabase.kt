@@ -19,7 +19,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SeriesRuleEntity::class,
         DeletedChapterTombstoneEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class ReadexDatabase : RoomDatabase() {
@@ -41,13 +41,22 @@ abstract class ReadexDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE series_rule ADD COLUMN lastNotifiedChapterId TEXT")
+                db.execSQL("ALTER TABLE series_rule ADD COLUMN baselineIsManual INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE series_rule ADD COLUMN lastCheckedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE series_rule ADD COLUMN lastNote TEXT")
+            }
+        }
+
         fun build(context: Context): ReadexDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 ReadexDatabase::class.java,
                 "readex.db",
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
     }
 }

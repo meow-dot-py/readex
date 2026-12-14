@@ -437,7 +437,11 @@ class DownloadRepositoryTest {
         override suspend fun isTombstoned(chapterId: String): Boolean = chapterId in tombstones
         override suspend fun getAllTombstoneIds(): List<String> = tombstones.keys.toList()
         override fun observeRule(mangaId: String): Flow<SeriesRuleEntity?> = flowOf(null)
+        override suspend fun getRule(mangaId: String): SeriesRuleEntity? = null
+        override suspend fun getEnabledRules(): List<SeriesRuleEntity> = emptyList()
+        override fun observeEnabledRules(): Flow<List<SeriesRuleEntity>> = flowOf(emptyList())
         override suspend fun upsertRule(rule: SeriesRuleEntity) = Unit
+        override suspend fun deleteRule(mangaId: String) = Unit
     }
 
     private class InMemoryProgressDao : ReadingProgressDao {

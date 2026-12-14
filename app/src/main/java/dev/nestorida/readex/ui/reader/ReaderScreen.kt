@@ -124,6 +124,7 @@ data class ReaderLaunchArgs(
     val mangaTitle: String,
     val coverUrl: String,
     val chapterLabel: String,
+    val chapterNumber: String? = null,
     val languageCode: String,
     val scanlationGroup: String,
     val startAtBeginning: Boolean = false,

@@ -37,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -184,8 +185,22 @@ class DownloadRepository(
                     storage.deleteReaderCache(chapter.id)
                 }
                 DownloadState.QUEUED, DownloadState.DOWNLOADING -> {
-                    scheduler.scheduleQueue(requireUnmetered = isAutomatic && prefs.wifiOnlyDownloads)
+                    if (!isAutomatic) {
+                        scheduler.scheduleQueue(requireUnmetered = false)
+                    }
                     return EnqueueDownloadResult.AlreadyQueued
+                }
+                DownloadState.PAUSED -> {
+                    if (isAutomatic) {
+                        return EnqueueDownloadResult.Blocked("Paused by user")
+                    }
+                    keepExistingProgress = true
+                }
+                DownloadState.FAILED -> {
+                    if (isAutomatic) {
+                        return EnqueueDownloadResult.Blocked(existing.errorMessage ?: "Download failed")
+                    }
+                    keepExistingProgress = true
                 }
                 else -> keepExistingProgress = true
             }
@@ -454,34 +469,44 @@ class DownloadRepository(
     }
 
     /**
-     * Sequentially processes all `QUEUED` downloads. Returns `true` if any item failed with a
-     * transient network error and should be retried by WorkManager.
+     * Sequentially processes all `QUEUED` downloads. Returns `true` if any automatic download
+     * hit a transient network error and should be retried by WorkManager (when `!isFinalAttempt`).
      */
-    suspend fun processQueuedDownloads(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun processQueuedDownloads(isFinalAttempt: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         processMutex.withLock {
             var shouldRetryTransient = false
-            val skippedWifiAuto = mutableSetOf<String>()
+            var needsUnmeteredReschedule = false
+            val skippedThisRun = mutableSetOf<String>()
             while (true) {
                 val prefs = preferencesFlow.first()
                 val metered = isNetworkMetered()
                 val queued = downloadDao.getByState(DownloadState.QUEUED.dbValue)
-                    .filterNot { it.chapterId in skippedWifiAuto }
+                    .filterNot { it.chapterId in skippedThisRun }
                 if (queued.isEmpty()) break
                 val next = queued.first()
                 if (next.isAutomatic && prefs.wifiOnlyDownloads && metered) {
                     // Do not drain Wi-Fi-only automatic downloads when running on cellular.
-                    skippedWifiAuto += next.chapterId
-                    scheduler.scheduleQueue(requireUnmetered = true)
+                    skippedThisRun += next.chapterId
+                    needsUnmeteredReschedule = true
                     continue
                 }
-                val retry = processSingleRecord(next)
-                if (retry) shouldRetryTransient = true
+                val retry = processSingleRecord(next, isFinalAttempt = isFinalAttempt)
+                if (retry) {
+                    shouldRetryTransient = true
+                    skippedThisRun += next.chapterId
+                }
+            }
+            if (needsUnmeteredReschedule) {
+                scheduler.scheduleQueue(requireUnmetered = true)
             }
             shouldRetryTransient
         }
     }
 
-    private suspend fun processSingleRecord(initial: DownloadRecordEntity): Boolean {
+    private suspend fun processSingleRecord(
+        initial: DownloadRecordEntity,
+        isFinalAttempt: Boolean,
+    ): Boolean {
         val chapterId = initial.chapterId
         val prefs = preferencesFlow.first()
 
@@ -563,16 +588,35 @@ class DownloadRepository(
                 errorMessage = e.message ?: "Folder permission lost. Choose folder again.",
                 updatedAt = nowMillis(),
             )
-        } catch (e: IOException) {
+        } catch (e: SerializationException) {
             val latest = downloadDao.getByChapterId(chapterId)
             if (latest != null && DownloadState.fromDb(latest.state) == DownloadState.DOWNLOADING) {
                 downloadDao.updateState(
                     chapterId = chapterId,
                     state = DownloadState.FAILED.dbValue,
-                    errorMessage = e.message ?: "Download failed. Tap retry to continue.",
+                    errorMessage = "Unexpected response from MangaDex. Tap retry when connected.",
                     updatedAt = nowMillis(),
                 )
-                transientFailure = true
+            }
+        } catch (e: IOException) {
+            val latest = downloadDao.getByChapterId(chapterId)
+            if (latest != null && DownloadState.fromDb(latest.state) == DownloadState.DOWNLOADING) {
+                if (latest.isAutomatic && !isFinalAttempt) {
+                    downloadDao.updateState(
+                        chapterId = chapterId,
+                        state = DownloadState.QUEUED.dbValue,
+                        errorMessage = "Temporary network error — will retry automatically.",
+                        updatedAt = nowMillis(),
+                    )
+                    transientFailure = true
+                } else {
+                    downloadDao.updateState(
+                        chapterId = chapterId,
+                        state = DownloadState.FAILED.dbValue,
+                        errorMessage = e.message ?: "Download failed. Tap retry to continue.",
+                        updatedAt = nowMillis(),
+                    )
+                }
             }
         }
         return transientFailure

@@ -128,6 +128,10 @@ data class SeriesRuleEntity(
     val baselineChapterId: String?,
     val pendingEditionChapterId: String?,
     val updatedAt: Long,
+    val lastNotifiedChapterId: String? = null,
+    @ColumnInfo(defaultValue = "0") val baselineIsManual: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val lastCheckedAt: Long = 0L,
+    val lastNote: String? = null,
 )
 
 @Entity(

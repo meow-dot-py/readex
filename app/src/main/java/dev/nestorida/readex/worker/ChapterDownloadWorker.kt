@@ -20,11 +20,17 @@ class ChapterDownloadWorker(
 
     override suspend fun doWork(): Result {
         val container = (applicationContext as? ReadexApp)?.container ?: return Result.failure()
-        container.downloadRepository.processQueuedDownloads()
-        return Result.success()
+        val isFinalAttempt = runAttemptCount >= MAX_AUTO_RETRIES
+        val shouldRetry = container.downloadRepository.processQueuedDownloads(isFinalAttempt = isFinalAttempt)
+        return if (shouldRetry && !isFinalAttempt) {
+            Result.retry()
+        } else {
+            Result.success()
+        }
     }
 
     companion object {
+        private const val MAX_AUTO_RETRIES = 3
         private const val UNIQUE_WORK_MANUAL = "readex_chapter_downloads_manual"
         private const val UNIQUE_WORK_WIFI = "readex_chapter_downloads_wifi"
 
@@ -40,7 +46,7 @@ class ChapterDownloadWorker(
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context.applicationContext)
-                .enqueueUniqueWork(workName, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+                .enqueueUniqueWork(workName, ExistingWorkPolicy.KEEP, request)
         }
     }
 }

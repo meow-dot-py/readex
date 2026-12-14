@@ -1,6 +1,13 @@
 package dev.nestorida.readex.ui.rules
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -12,19 +19,28 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -34,13 +50,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.nestorida.readex.data.local.prefs.UserPreferencesRepository
 import dev.nestorida.readex.domain.model.AppPreferences
 import dev.nestorida.readex.domain.model.ContentRating
 import dev.nestorida.readex.domain.model.ReadingLanguage
 import dev.nestorida.readex.ui.components.EditorialCard
+import dev.nestorida.readex.ui.security.AppLockGuard
 import dev.nestorida.readex.ui.security.BiometricAuthHelper
 import dev.nestorida.readex.ui.theme.ReadexColors
+import dev.nestorida.readex.worker.NotificationHelper
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -52,7 +73,44 @@ fun RulesScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    var notifCheckTick by remember { mutableIntStateOf(0) }
+    val hasNotifPermission = remember(notifCheckTick, preferences.notificationsEnabled) {
+        NotificationHelper.hasNotificationPermission(context)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notifCheckTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        AppLockGuard.clearSuppression()
+        notifCheckTick++
+        if (!granted) {
+            Toast.makeText(
+                context,
+                "Notification permission denied. You can enable it in Android Settings.",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    fun openSystemNotificationSettings() {
+        AppLockGuard.suppressNextResumeLock()
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+        runCatching { context.startActivity(intent) }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -272,8 +330,62 @@ fun RulesScreen(
                     title = "Release notifications",
                     subtitle = "Notify when the next eligible chapter appears.",
                     checked = preferences.notificationsEnabled,
-                    onCheckedChange = { scope.launch { preferencesRepository.setNotificationsEnabled(it) } },
+                    onCheckedChange = { enable ->
+                        scope.launch { preferencesRepository.setNotificationsEnabled(enable) }
+                        if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPermission) {
+                            AppLockGuard.suppressNextResumeLock()
+                            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
                 )
+                if (preferences.notificationsEnabled && !hasNotifPermission) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = ReadexColors.WarnBg,
+                        border = BorderStroke(1.dp, ReadexColors.WarnText.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsOff,
+                                contentDescription = null,
+                                tint = ReadexColors.WarnText,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Android notification permission is not granted yet.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ReadexColors.WarnText,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        val canPrompt = activity?.shouldShowRequestPermissionRationale(
+                                            Manifest.permission.POST_NOTIFICATIONS,
+                                        ) == true
+                                        if (canPrompt || notifCheckTick <= 1) {
+                                            AppLockGuard.suppressNextResumeLock()
+                                            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        } else {
+                                            openSystemNotificationSettings()
+                                        }
+                                    } else {
+                                        openSystemNotificationSettings()
+                                    }
+                                },
+                            ) {
+                                Text("Allow", color = ReadexColors.AccentSoft, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
                 HorizontalDivider(color = ReadexColors.Border)
                 Spacer(Modifier.height(10.dp))
                 val committedQuota = preferences.storageQuotaMb.toFloat().coerceIn(50f, 2000f)

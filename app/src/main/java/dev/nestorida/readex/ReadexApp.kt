@@ -18,10 +18,14 @@ import dev.nestorida.readex.data.remote.ApiRateLimiter
 import dev.nestorida.readex.data.remote.AtHomePageLoader
 import dev.nestorida.readex.data.remote.MangaDexApi
 import dev.nestorida.readex.data.repository.AccountRepository
+import dev.nestorida.readex.data.repository.AndroidReleaseNotifier
+import dev.nestorida.readex.data.repository.AutomationRepository
 import dev.nestorida.readex.data.repository.CatalogRepository
 import dev.nestorida.readex.data.repository.DownloadRepository
 import dev.nestorida.readex.data.repository.MangaDexChapterDownloadFetcher
+import dev.nestorida.readex.data.repository.MangaDexChapterReleaseSource
 import dev.nestorida.readex.data.repository.ReaderRepository
+import dev.nestorida.readex.worker.NotificationHelper
 import dev.nestorida.readex.worker.WorkManagerDownloadScheduler
 import dev.nestorida.readex.worker.WorkManagerSyncScheduler
 import okhttp3.OkHttpClient
@@ -53,6 +57,11 @@ class AppContainer(context: Context) {
         syncScheduler = WorkManagerSyncScheduler(appContext),
     )
 
+    val isNetworkMetered: () -> Boolean = {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        cm?.isActiveNetworkMetered == true
+    }
+
     val downloadRepository: DownloadRepository = DownloadRepository(
         downloadDao = database.downloadDao(),
         readingProgressDao = database.readingProgressDao(),
@@ -61,10 +70,19 @@ class AppContainer(context: Context) {
         fetcher = MangaDexChapterDownloadFetcher(api = api, pageLoader = pageLoader),
         preferencesFlow = preferencesRepository.preferences,
         scheduler = WorkManagerDownloadScheduler(appContext),
-        isNetworkMetered = {
-            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            cm?.isActiveNetworkMetered == true
-        },
+        isNetworkMetered = isNetworkMetered,
+    )
+
+    val automationRepository: AutomationRepository = AutomationRepository(
+        downloadDao = database.downloadDao(),
+        mangaDao = database.mangaDao(),
+        readingProgressDao = database.readingProgressDao(),
+        libraryDao = database.libraryDao(),
+        downloadRepository = downloadRepository,
+        releaseSource = MangaDexChapterReleaseSource(api),
+        notifier = AndroidReleaseNotifier(appContext),
+        preferencesFlow = preferencesRepository.preferences,
+        isNetworkMetered = isNetworkMetered,
     )
 
     val readerRepository: ReaderRepository = ReaderRepository(
@@ -84,6 +102,7 @@ class ReadexApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        NotificationHelper.ensureChannel(this)
     }
 
     override fun newImageLoader(context: Context): ImageLoader {

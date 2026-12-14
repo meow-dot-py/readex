@@ -358,6 +358,19 @@ data class DownloadItem(
         }
 }
 
+data class SeriesAutoRule(
+    val mangaId: String,
+    val enabled: Boolean,
+    val baselineChapter: Int?,
+    val baselineChapterId: String?,
+    val baselineIsManual: Boolean,
+    val pendingEditionChapterId: String?,
+    val lastNotifiedChapterId: String?,
+    val lastCheckedAt: Long,
+    val lastNote: String?,
+    val updatedAt: Long,
+)
+
 data class ReadingProgress(
     val chapterId: String,
     val mangaId: String,

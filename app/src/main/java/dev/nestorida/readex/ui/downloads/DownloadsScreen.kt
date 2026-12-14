@@ -58,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.nestorida.readex.data.local.prefs.UserPreferencesRepository
 import dev.nestorida.readex.data.local.storage.FolderAccessState
+import dev.nestorida.readex.data.repository.AutomationRepository
 import dev.nestorida.readex.data.repository.DownloadRepository
 import dev.nestorida.readex.data.repository.EnqueueDownloadResult
 import dev.nestorida.readex.domain.model.AppPreferences
@@ -77,6 +78,8 @@ fun DownloadsScreen(
     preferences: AppPreferences,
     preferencesRepository: UserPreferencesRepository,
     downloadRepository: DownloadRepository,
+    automationRepository: AutomationRepository,
+    trackedSeriesCount: Int,
     downloads: List<DownloadItem>,
     readChapterIds: Set<String>,
     ownerId: String?,
@@ -91,6 +94,7 @@ fun DownloadsScreen(
     var folderAccess by remember { mutableStateOf<FolderAccessState>(FolderAccessState.NotConfigured) }
     var confirmDeleteAllRead by remember { mutableStateOf(false) }
     var pendingDeleteItem by remember { mutableStateOf<DownloadItem?>(null) }
+    var checkingReleases by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         downloadRepository.reconcileStorage()
@@ -142,13 +146,68 @@ fun DownloadsScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item(key = "header") {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Downloads", style = MaterialTheme.typography.displayLarge, color = ReadexColors.Ink)
-                Text(
-                    text = "Offline .cbz chapters saved in your chosen folder.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = ReadexColors.Muted,
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Downloads", style = MaterialTheme.typography.displayLarge, color = ReadexColors.Ink)
+                    Text(
+                        text = if (trackedSeriesCount > 0) {
+                            "Offline .cbz chapters · tracking $trackedSeriesCount series for next chapter."
+                        } else {
+                            "Offline .cbz chapters saved in your chosen folder."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ReadexColors.Muted,
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        if (trackedSeriesCount == 0) {
+                            Toast.makeText(
+                                context,
+                                "Open a manga and enable Auto-download next chapter first.",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else {
+                            checkingReleases = true
+                            scope.launch {
+                                try {
+                                    val summary = automationRepository.checkAllEnabledSeries(force = true)
+                                    val msg = when {
+                                        summary.pausedGlobally -> "Automatic downloads are disabled in Rules."
+                                        summary.failedSeriesCount > 0 && summary.checkedSeriesCount == 0 ->
+                                            "Could not reach MangaDex. Check your connection."
+                                        summary.newlyFoundCount > 0 ->
+                                            "Checked ${summary.checkedSeriesCount} series · ${summary.newlyFoundCount} new chapter(s) found."
+                                        summary.failedSeriesCount > 0 ->
+                                            "Checked ${summary.checkedSeriesCount} series (${summary.failedSeriesCount} failed)."
+                                        else ->
+                                            "Checked ${summary.checkedSeriesCount} series · all up to date."
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                } finally {
+                                    checkingReleases = false
+                                }
+                            }
+                        }
+                    },
+                    enabled = !checkingReleases,
+                    shape = RoundedCornerShape(9.dp),
+                    border = BorderStroke(1.dp, ReadexColors.Border),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, tint = ReadexColors.AccentSoft, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (checkingReleases) "Checking…" else "Check",
+                        color = ReadexColors.AccentSoft,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
         }
 
@@ -534,7 +593,7 @@ private fun QueueDownloadRow(
 
         Spacer(Modifier.height(6.dp))
         val statusText = when (item.state) {
-            DownloadState.QUEUED -> "Queued…"
+            DownloadState.QUEUED -> item.errorMessage ?: "Queued…"
             DownloadState.DOWNLOADING -> if (item.pageCount > 0) {
                 "Downloading · ${item.downloadedPages} / ${item.pageCount} pages"
             } else {
