@@ -87,7 +87,7 @@ fun ExploreScreen(
     var filter by remember { mutableStateOf(CatalogFilter()) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var showSyntaxHelp by rememberSaveable { mutableStateOf(false) }
-    var pageOffset by rememberSaveable { mutableIntStateOf(0) }
+    var pageOffset by remember { mutableIntStateOf(0) }
     var retryTick by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(initialQuery) {
@@ -127,6 +127,8 @@ fun ExploreScreen(
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(
+        initialQuery,
+        initialTagId,
         submittedQuery,
         filter,
         preferences.enabledLanguages,
@@ -134,6 +136,8 @@ fun ExploreScreen(
         pageOffset,
         retryTick,
     ) {
+        // Wait for pending hand-off from Home search or MangaDetail tag tap so we don't fire a wasted default request.
+        if (initialQuery.isNotBlank() || initialTagId.isNotBlank()) return@LaunchedEffect
         loading = true
         error = null
         try {

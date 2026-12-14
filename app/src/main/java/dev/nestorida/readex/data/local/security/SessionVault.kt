@@ -7,8 +7,10 @@ import android.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -72,8 +74,11 @@ class KeystoreSessionVault(
             val plaintext = cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)).toString(Charsets.UTF_8)
             VaultReadResult.Loaded(json.decodeFromString(plaintext))
         } catch (e: GeneralSecurityException) {
-            clear()
+            clearAndResetKey()
             VaultReadResult.Corrupted("Saved session could not be decrypted. Please reconnect MangaDex.")
+        } catch (e: ProviderException) {
+            clearAndResetKey()
+            VaultReadResult.Corrupted("Device keystore error while reading session. Please reconnect MangaDex.")
         } catch (e: IllegalArgumentException) {
             clear()
             VaultReadResult.Corrupted("Saved session data was invalid. Please reconnect MangaDex.")
@@ -82,18 +87,52 @@ class KeystoreSessionVault(
 
     override fun save(session: StoredOAuthSession) {
         val payload = json.encodeToString(session).toByteArray(Charsets.UTF_8)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val encrypted = cipher.doFinal(payload)
+        val encryptedPair = try {
+            encryptPayload(payload)
+        } catch (e: GeneralSecurityException) {
+            deleteKeyAlias()
+            tryEncryptOrThrow(payload)
+        } catch (e: ProviderException) {
+            deleteKeyAlias()
+            tryEncryptOrThrow(payload)
+        }
         val ok = prefs.edit()
-            .putString(KEY_BLOB, Base64.encodeToString(encrypted, Base64.NO_WRAP))
-            .putString(KEY_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            .putString(KEY_BLOB, Base64.encodeToString(encryptedPair.first, Base64.NO_WRAP))
+            .putString(KEY_IV, Base64.encodeToString(encryptedPair.second, Base64.NO_WRAP))
             .commit()
-        check(ok) { "Failed to persist encrypted OAuth session." }
+        if (!ok) throw IOException("Failed to persist encrypted OAuth session.")
     }
 
     override fun clear() {
         prefs.edit().clear().commit()
+    }
+
+    private fun clearAndResetKey() {
+        clear()
+        deleteKeyAlias()
+    }
+
+    private fun deleteKeyAlias() {
+        runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(keyAlias)) {
+                keyStore.deleteEntry(keyAlias)
+            }
+        }
+    }
+
+    private fun encryptPayload(payload: ByteArray): Pair<ByteArray, ByteArray> {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        return cipher.doFinal(payload) to cipher.iv
+    }
+
+    private fun tryEncryptOrThrow(payload: ByteArray): Pair<ByteArray, ByteArray> = try {
+        encryptPayload(payload)
+    } catch (e: GeneralSecurityException) {
+        throw IOException("Device keystore could not encrypt session.", e)
+    } catch (e: ProviderException) {
+        throw IOException("Device keystore error while saving session.", e)
     }
 
     companion object {

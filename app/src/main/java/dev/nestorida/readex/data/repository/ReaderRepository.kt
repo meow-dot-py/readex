@@ -11,6 +11,7 @@ import dev.nestorida.readex.domain.model.ChapterManifest
 import dev.nestorida.readex.domain.model.DownloadState
 import dev.nestorida.readex.domain.model.ReadingProgress
 import dev.nestorida.readex.domain.rules.CbzArchive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -18,15 +19,58 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+
+interface ReaderRemoteSource {
+    suspend fun getChapterManifest(chapterId: String): ChapterManifest
+    suspend fun getParentMangaId(chapterId: String): String
+}
+
+interface ReaderPageLoader {
+    fun setConcurrencyLimit(limit: Int)
+    fun cachedBitmap(url: String): DecodedPage?
+    fun knownAspectRatio(url: String): Float?
+    suspend fun loadPage(url: String, forceReload: Boolean = false): DecodedPage
+    suspend fun loadLocalFile(cacheKey: String, file: File): DecodedPage
+}
+
+class MangaDexReaderRemoteSource(private val api: MangaDexApi) : ReaderRemoteSource {
+    override suspend fun getChapterManifest(chapterId: String): ChapterManifest = api.getChapterManifest(chapterId)
+    override suspend fun getParentMangaId(chapterId: String): String = api.getParentMangaId(chapterId)
+}
+
+class AtHomeReaderPageLoader(private val loader: AtHomePageLoader) : ReaderPageLoader {
+    override fun setConcurrencyLimit(limit: Int) = loader.setConcurrencyLimit(limit)
+    override fun cachedBitmap(url: String): DecodedPage? = loader.cachedBitmap(url)
+    override fun knownAspectRatio(url: String): Float? = loader.knownAspectRatio(url)
+    override suspend fun loadPage(url: String, forceReload: Boolean): DecodedPage = loader.loadPage(url, forceReload)
+    override suspend fun loadLocalFile(cacheKey: String, file: File): DecodedPage = loader.loadLocalFile(cacheKey, file)
+}
 
 class ReaderRepository(
-    private val api: MangaDexApi,
-    private val pageLoader: AtHomePageLoader,
+    private val remote: ReaderRemoteSource,
+    private val pageLoader: ReaderPageLoader,
     private val progressDao: ReadingProgressDao,
     private val downloadDao: DownloadDao,
     private val downloadStorage: DownloadStorage,
     cacheDir: File,
 ) {
+    constructor(
+        api: MangaDexApi,
+        pageLoader: AtHomePageLoader,
+        progressDao: ReadingProgressDao,
+        downloadDao: DownloadDao,
+        downloadStorage: DownloadStorage,
+        cacheDir: File,
+    ) : this(
+        remote = MangaDexReaderRemoteSource(api),
+        pageLoader = AtHomeReaderPageLoader(pageLoader),
+        progressDao = progressDao,
+        downloadDao = downloadDao,
+        downloadStorage = downloadStorage,
+        cacheDir = cacheDir,
+    )
+
     private val cbzCacheRoot = File(cacheDir, "cbz_reader").apply { mkdirs() }
     private val cbzUnpackMutex = Mutex()
 
@@ -45,29 +89,50 @@ class ReaderRepository(
 
     /**
      * Resolves a chapter manifest from a local downloaded `.cbz` first (zero network calls,
-     * works in airplane mode), falling back to MangaDex@Home when no valid local archive exists.
+     * works in airplane mode). If a local `.cbz` record exists but cannot be opened and online
+     * fallback also fails (e.g. airplane mode), surfaces a clear local-file error instead of a
+     * misleading network error.
      */
     suspend fun getManifest(chapterId: String): ChapterManifest = withContext(Dispatchers.IO) {
         val localRecord = downloadDao.getByChapterId(chapterId)
+        var localCbzFailure: String? = null
+
         if (localRecord != null && DownloadState.fromDb(localRecord.state) == DownloadState.COMPLETED) {
             val uri = localRecord.documentUri.orEmpty()
             if (uri.isNotBlank()) {
-                val localPages = tryOpenLocalCbz(chapterId, uri, localRecord.updatedAt)
-                if (!localPages.isNullOrEmpty()) {
-                    // Embed recordUpdatedAt in the local key so re-downloaded chapters never reuse stale RAM bitmaps.
-                    val rev = localRecord.updatedAt
-                    return@withContext ChapterManifest(
-                        chapterId = chapterId,
-                        pageUrls = localPages.map { "$LOCAL_SCHEME${it.absolutePath}?v=$rev" },
-                        isLocalOffline = true,
-                    )
+                val opened = tryOpenLocalCbz(chapterId, uri, localRecord.updatedAt)
+                if (opened.isSuccess) {
+                    val localPages = opened.getOrThrow()
+                    if (localPages.isNotEmpty()) {
+                        val rev = localRecord.updatedAt
+                        return@withContext ChapterManifest(
+                            chapterId = chapterId,
+                            pageUrls = localPages.map { "$LOCAL_SCHEME${it.absolutePath}?v=$rev" },
+                            isLocalOffline = true,
+                        )
+                    }
+                } else {
+                    val err = opened.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    localCbzFailure = err?.message
+                        ?: "Could not open the offline .cbz file. Check download folder permission or re-download this chapter."
                 }
             }
         }
-        api.getChapterManifest(chapterId)
+
+        try {
+            remote.getChapterManifest(chapterId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            if (localCbzFailure != null) {
+                throw IOException(localCbzFailure, e)
+            }
+            throw e
+        }
     }
 
-    suspend fun resolveParentMangaId(chapterId: String): String = api.getParentMangaId(chapterId)
+    suspend fun resolveParentMangaId(chapterId: String): String = remote.getParentMangaId(chapterId)
 
     fun setPageConcurrency(limit: Int) = pageLoader.setConcurrencyLimit(limit)
 
@@ -88,7 +153,7 @@ class ReaderRepository(
         chapterId: String,
         documentUri: String,
         recordUpdatedAt: Long,
-    ): List<File>? = cbzUnpackMutex.withLock {
+    ): Result<List<File>> = cbzUnpackMutex.withLock {
         val safeId = chapterId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
         val chapterDir = File(cbzCacheRoot, safeId)
         val stampFile = File(chapterDir, ".stamp")
@@ -100,20 +165,29 @@ class ReaderRepository(
                 .orEmpty()
             if (cachedPages.isNotEmpty()) {
                 chapterDir.setLastModified(System.currentTimeMillis())
-                return@withLock cachedPages
+                return@withLock Result.success(cachedPages)
             }
         }
 
-        val input = downloadStorage.openInputStream(documentUri) ?: return@withLock null
-        return@withLock runCatching {
+        val input = downloadStorage.openInputStream(documentUri)
+            ?: return@withLock Result.failure(
+                IOException("Offline .cbz could not be read. Check download folder permission or re-download this chapter."),
+            )
+        return@withLock try {
             input.use { stream ->
                 val files = CbzArchive.extractImagesFromStream(stream, chapterDir)
                 stampFile.writeText(recordUpdatedAt.toString())
                 chapterDir.setLastModified(System.currentTimeMillis())
                 trimCbzCache(keepDirName = safeId)
-                files
+                Result.success(files)
             }
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(
+                IOException("Offline .cbz file appears corrupted or unreadable. Delete and re-download this chapter.", e),
+            )
+        }
     }
 
     private fun trimCbzCache(keepDirName: String, maxChapters: Int = 2) {

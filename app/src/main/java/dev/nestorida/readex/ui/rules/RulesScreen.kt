@@ -103,7 +103,24 @@ fun RulesScreen(
                                 )
                             }
                         } else {
-                            scope.launch { preferencesRepository.setAppLockEnabled(false) }
+                            val host = activity
+                            if (host != null && BiometricAuthHelper.canAuthenticate(context)) {
+                                BiometricAuthHelper.authenticate(
+                                    activity = host,
+                                    title = "Disable Readex lock",
+                                    subtitle = "Confirm your fingerprint or device screen lock",
+                                    onSuccess = {
+                                        scope.launch { preferencesRepository.setAppLockEnabled(false) }
+                                    },
+                                    onError = { err ->
+                                        if (!err.isNullOrBlank()) {
+                                            Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                )
+                            } else {
+                                scope.launch { preferencesRepository.setAppLockEnabled(false) }
+                            }
                         }
                     },
                 )

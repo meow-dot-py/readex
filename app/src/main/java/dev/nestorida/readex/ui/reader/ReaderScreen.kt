@@ -144,7 +144,7 @@ fun ReaderScreen(
     preferencesRepository: UserPreferencesRepository,
     readerRepository: ReaderRepository,
     onSwitchChapter: (Chapter) -> Unit,
-    onFinishChapter: (chapterId: String, mangaId: String) -> Unit,
+    onFinishChapter: (chapterId: String, mangaId: String, exitReader: Boolean) -> Unit,
     onExit: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -362,7 +362,8 @@ fun ReaderScreen(
                         initialFirstVisibleItemIndex = safeFirst,
                         initialFirstVisibleItemScrollOffset = (scrollFraction * viewportWPx).roundToInt().coerceAtLeast(0),
                     )
-                    val pagerState = rememberPagerState(initialPage = safeFirst) { pageCount }
+                    val pagerState = rememberPagerState(initialPage = safeFirst) { pageCount + 1 }
+                    val isOnEndCard = mode != ReaderMode.VERTICAL_SCROLL && pagerState.currentPage >= pageCount
 
                     if (mode == ReaderMode.VERTICAL_SCROLL) {
                         LaunchedEffect(listState, viewportWPx) {
@@ -378,7 +379,7 @@ fun ReaderScreen(
                     } else {
                         LaunchedEffect(pagerState) {
                             snapshotFlow { pagerState.settledPage }.collect { idx ->
-                                currentPage = idx
+                                currentPage = idx.coerceIn(0, pageCount - 1)
                                 scrollFraction = 0f
                                 panOffset = Offset.Zero
                             }
@@ -386,7 +387,8 @@ fun ReaderScreen(
                     }
 
                     fun jumpTo(targetIndex: Int) {
-                        val clamped = targetIndex.coerceIn(0, pageCount - 1)
+                        val maxIdx = if (mode == ReaderMode.VERTICAL_SCROLL) pageCount - 1 else pageCount
+                        val clamped = targetIndex.coerceIn(0, maxIdx)
                         scope.launch {
                             if (mode == ReaderMode.VERTICAL_SCROLL) {
                                 listState.scrollToItem(clamped, 0)
@@ -397,17 +399,19 @@ fun ReaderScreen(
                     }
 
                     val onStageTap: (Float) -> Unit = { xFraction ->
-                        if (mode == ReaderMode.VERTICAL_SCROLL || zoom > 1.05f || xFraction in 0.28f..0.72f) {
+                        if (mode == ReaderMode.VERTICAL_SCROLL || isOnEndCard || zoom > 1.05f || xFraction in 0.28f..0.72f) {
                             menuVisible = !menuVisible
                             if (!menuVisible) settingsVisible = false
                         } else {
                             val forward = (xFraction < 0.28f) == (mode == ReaderMode.RIGHT_TO_LEFT)
-                            jumpTo(currentPage + if (forward) 1 else -1)
+                            val basePage = pagerState.currentPage
+                            jumpTo(basePage + if (forward) 1 else -1)
                         }
                     }
 
                     val latestZoom by rememberUpdatedState(zoom)
                     val latestTap by rememberUpdatedState(onStageTap)
+                    val latestOnEndCard by rememberUpdatedState(isOnEndCard)
 
                     val gestureModifier = Modifier
                         .fillMaxSize()
@@ -415,7 +419,9 @@ fun ReaderScreen(
                         .pointerInput(mode) {
                             detectTapGestures(
                                 onDoubleTap = {
-                                    updateZoom(if (latestZoom > 1.1f) 1f else 1.85f)
+                                    if (!latestOnEndCard) {
+                                        updateZoom(if (latestZoom > 1.1f) 1f else 1.85f)
+                                    }
                                 },
                                 onTap = { tapOffset ->
                                     latestTap(tapOffset.x / size.width.coerceAtLeast(1))
@@ -423,14 +429,19 @@ fun ReaderScreen(
                             )
                         }
                         .pointerInput(mode) {
+                            val slop = viewConfiguration.touchSlop
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
                                 val startZoom = latestZoom
                                 var localZoom = startZoom
+                                var accumX = 0f
+                                var accumY = 0f
+                                // 0 = undecided, 1 = locked horizontal pan, -1 = locked vertical scroll
+                                var verticalScrollAxisLock = 0
                                 do {
                                     val event = awaitPointerEvent(PointerEventPass.Initial)
                                     val pressedCount = event.changes.count { it.pressed }
-                                    if (pressedCount >= 2) {
+                                    if (pressedCount >= 2 && !latestOnEndCard) {
                                         val zoomFactor = event.calculateZoom()
                                         val panDelta = event.calculatePan()
                                         if (zoomFactor != 1f) {
@@ -448,16 +459,34 @@ fun ReaderScreen(
                                             panOffset = Offset.Zero
                                         }
                                         event.changes.forEach { it.consume() }
-                                    } else if (pressedCount == 1 && zoom > 1.05f && mode != ReaderMode.VERTICAL_SCROLL) {
+                                    } else if (pressedCount == 1 && zoom > 1.05f && !latestOnEndCard) {
                                         val panDelta = event.calculatePan()
-                                        if (panDelta != Offset.Zero) {
-                                            val maxX = viewportWPx * (zoom - 1f) * 0.5f
-                                            val maxY = viewportHPx * (zoom - 1f) * 0.5f
-                                            panOffset = Offset(
-                                                x = (panOffset.x + panDelta.x).coerceIn(-maxX, maxX),
-                                                y = (panOffset.y + panDelta.y).coerceIn(-maxY, maxY),
-                                            )
-                                            event.changes.forEach { it.consume() }
+                                        if (mode != ReaderMode.VERTICAL_SCROLL) {
+                                            if (panDelta != Offset.Zero) {
+                                                val maxX = viewportWPx * (zoom - 1f) * 0.5f
+                                                val maxY = viewportHPx * (zoom - 1f) * 0.5f
+                                                panOffset = Offset(
+                                                    x = (panOffset.x + panDelta.x).coerceIn(-maxX, maxX),
+                                                    y = (panOffset.y + panDelta.y).coerceIn(-maxY, maxY),
+                                                )
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        } else if (panDelta != Offset.Zero) {
+                                            if (verticalScrollAxisLock == 0) {
+                                                accumX += panDelta.x
+                                                accumY += panDelta.y
+                                                if (kotlin.math.abs(accumX) > slop || kotlin.math.abs(accumY) > slop) {
+                                                    verticalScrollAxisLock =
+                                                        if (kotlin.math.abs(accumX) > kotlin.math.abs(accumY)) 1 else -1
+                                                }
+                                            }
+                                            if (verticalScrollAxisLock == 1) {
+                                                val maxX = viewportWPx * (zoom - 1f) * 0.5f
+                                                panOffset = panOffset.copy(
+                                                    x = (panOffset.x + panDelta.x).coerceIn(-maxX, maxX),
+                                                )
+                                                event.changes.forEach { it.consume() }
+                                            }
                                         }
                                     }
                                 } while (event.changes.any { it.pressed })
@@ -466,6 +495,19 @@ fun ReaderScreen(
                                 }
                             }
                         }
+
+                    val handleEndFinish: () -> Unit = {
+                        persistProgress(finished = true)
+                        onFinishChapter(args.chapterId, args.mangaId, true)
+                    }
+                    val handleSwitchChapter: (Chapter) -> Unit = { target ->
+                        val advancingNext = nextChapter != null && target.id == nextChapter.id
+                        persistProgress(finished = advancingNext)
+                        if (advancingNext) {
+                            onFinishChapter(args.chapterId, args.mangaId, false)
+                        }
+                        onSwitchChapter(target)
+                    }
 
                     Box(modifier = gestureModifier) {
                         if (mode == ReaderMode.VERTICAL_SCROLL) {
@@ -496,15 +538,8 @@ fun ReaderScreen(
                                         chapterLabel = args.chapterLabel,
                                         nextChapter = nextChapter,
                                         prevChapter = prevChapter,
-                                        onFinish = {
-                                            persistProgress(finished = true)
-                                            onFinishChapter(args.chapterId, args.mangaId)
-                                        },
-                                        onSwitchChapter = { target ->
-                                            val advancingNext = nextChapter != null && target.id == nextChapter.id
-                                            persistProgress(finished = advancingNext)
-                                            onSwitchChapter(target)
-                                        },
+                                        onFinish = handleEndFinish,
+                                        onSwitchChapter = handleSwitchChapter,
                                     )
                                 }
                             }
@@ -512,28 +547,43 @@ fun ReaderScreen(
                             HorizontalPager(
                                 state = pagerState,
                                 reverseLayout = mode == ReaderMode.RIGHT_TO_LEFT,
-                                userScrollEnabled = zoom <= 1.05f,
+                                userScrollEnabled = zoom <= 1.05f || isOnEndCard,
                                 modifier = Modifier.fillMaxSize(),
                             ) { index ->
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .graphicsLayer {
-                                            scaleX = zoom
-                                            scaleY = zoom
-                                            translationX = panOffset.x
-                                            translationY = panOffset.y
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    ReaderPageItem(
-                                        url = pageUrls[index],
-                                        pageNumber = index + 1,
-                                        viewportW = viewportW,
-                                        viewportH = viewportH,
-                                        fit = fit,
-                                        readerRepository = readerRepository,
-                                    )
+                                if (index >= pageCount) {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        ChapterEndCard(
+                                            chapterLabel = args.chapterLabel,
+                                            nextChapter = nextChapter,
+                                            prevChapter = prevChapter,
+                                            onFinish = handleEndFinish,
+                                            onSwitchChapter = handleSwitchChapter,
+                                        )
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .graphicsLayer {
+                                                scaleX = zoom
+                                                scaleY = zoom
+                                                translationX = panOffset.x
+                                                translationY = panOffset.y
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        ReaderPageItem(
+                                            url = pageUrls[index],
+                                            pageNumber = index + 1,
+                                            viewportW = viewportW,
+                                            viewportH = viewportH,
+                                            fit = fit,
+                                            readerRepository = readerRepository,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -748,14 +798,17 @@ fun ReaderScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
+                                    val canGoPrev = if (isOnEndCard) pageCount > 0 else currentPage > 0
                                     OutlinedButton(
-                                        onClick = { jumpTo(currentPage - 1) },
-                                        enabled = currentPage > 0,
+                                        onClick = {
+                                            if (isOnEndCard) jumpTo(pageCount - 1) else jumpTo(currentPage - 1)
+                                        },
+                                        enabled = canGoPrev,
                                         shape = RoundedCornerShape(9.dp),
                                         border = BorderStroke(1.dp, ReadexColors.Border),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                     ) {
-                                        Text("Prev", color = if (currentPage > 0) ReadexColors.Ink else ReadexColors.Muted, fontSize = 12.sp)
+                                        Text("Prev", color = if (canGoPrev) ReadexColors.Ink else ReadexColors.Muted, fontSize = 12.sp)
                                     }
 
                                     Text(
@@ -785,10 +838,7 @@ fun ReaderScreen(
                                     val onLastPage = currentPage >= pageCount - 1
                                     if (onLastPage) {
                                         Button(
-                                            onClick = {
-                                                persistProgress(finished = true)
-                                                onFinishChapter(args.chapterId, args.mangaId)
-                                            },
+                                            onClick = handleEndFinish,
                                             shape = RoundedCornerShape(9.dp),
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = ReadexColors.Accent,

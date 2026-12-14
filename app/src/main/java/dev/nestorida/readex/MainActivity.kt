@@ -23,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -78,9 +79,35 @@ class MainActivity : FragmentActivity() {
     }
 }
 
-private sealed interface DetailRoute {
+internal sealed interface DetailRoute {
     data class Series(val mangaId: String, val preview: Manga? = null) : DetailRoute
     data class Author(val creator: CreatorRef) : DetailRoute
+
+    companion object {
+        fun serialize(route: DetailRoute): String = when (route) {
+            is Series -> "s:${route.mangaId}"
+            is Author -> "a:${route.creator.id}|${route.creator.name}"
+        }
+
+        fun deserialize(raw: String): DetailRoute? = when {
+            raw.startsWith("s:") -> {
+                val id = raw.removePrefix("s:")
+                if (id.isBlank()) null else Series(mangaId = id, preview = null)
+            }
+            raw.startsWith("a:") -> {
+                val rest = raw.removePrefix("a:")
+                val id = rest.substringBefore('|', "")
+                val name = rest.substringAfter('|', "")
+                if (id.isBlank()) null else Author(CreatorRef(id = id, name = name.ifBlank { "Creator" }))
+            }
+            else -> null
+        }
+
+        val StackSaver = listSaver<List<DetailRoute>, String>(
+            save = { stack -> stack.map(::serialize) },
+            restore = { saved -> saved.mapNotNull(::deserialize) },
+        )
+    }
 }
 
 @Composable
@@ -224,7 +251,9 @@ private fun ReadexRoot(container: AppContainer) {
     var exploreInitialTagId by rememberSaveable { mutableStateOf("") }
     var showAccountDialog by rememberSaveable { mutableStateOf(false) }
 
-    var detailStack by remember { mutableStateOf<List<DetailRoute>>(emptyList()) }
+    var detailStack by rememberSaveable(stateSaver = DetailRoute.StackSaver) {
+        mutableStateOf<List<DetailRoute>>(emptyList())
+    }
     var activeReader by remember { mutableStateOf<ReaderLaunchArgs?>(null) }
 
     fun pushSeries(mangaId: String, preview: Manga? = null) {
@@ -435,7 +464,7 @@ private fun ReadexRoot(container: AppContainer) {
                         startAtBeginning = true,
                     )
                 },
-                onFinishChapter = { chapterId, mangaId ->
+                onFinishChapter = { chapterId, mangaId, exitReader ->
                     val owner = identity
                     if (owner != null) {
                         scope.launch {
@@ -444,17 +473,23 @@ private fun ReadexRoot(container: AppContainer) {
                                     container.readerRepository.resolveParentMangaId(chapterId)
                                 }
                                 container.accountRepository.setChapterRead(owner.id, resolvedMangaId, chapterId, read = true)
-                                Toast.makeText(context, "Chapter marked as read.", Toast.LENGTH_SHORT).show()
+                                if (exitReader) {
+                                    Toast.makeText(context, "Chapter marked as read.", Toast.LENGTH_SHORT).show()
+                                }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Exception) {
-                                Toast.makeText(context, "Saved offline; will sync when online.", Toast.LENGTH_SHORT).show()
+                                if (exitReader) {
+                                    Toast.makeText(context, "Saved offline; will sync when online.", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         }
-                    } else {
+                    } else if (exitReader) {
                         Toast.makeText(context, "Chapter marked as finished.", Toast.LENGTH_SHORT).show()
                     }
-                    activeReader = null
+                    if (exitReader) {
+                        activeReader = null
+                    }
                 },
                 onExit = { activeReader = null },
             )

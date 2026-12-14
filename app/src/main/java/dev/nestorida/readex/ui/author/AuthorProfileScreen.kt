@@ -86,7 +86,7 @@ fun AuthorProfileScreen(
 
     var sortName by rememberSaveable(creator.id) { mutableStateOf(CatalogSort.POPULAR.name) }
     var filterByMyLanguages by rememberSaveable(creator.id) { mutableStateOf(true) }
-    var offset by rememberSaveable(creator.id) { mutableIntStateOf(0) }
+    var offset by remember(creator.id) { mutableIntStateOf(0) }
     var retryTick by remember { mutableIntStateOf(0) }
 
     val sort = remember(sortName) {
