@@ -102,7 +102,7 @@ app/src/main/java/<package>/
 
 ## 5. Confirmed Product Decisions
 
-1. **Clean-slate rebuild**: Start fresh from 0 inside `C:\Users\Usuario\dev\Readex` (keeping the visual design system, MangaDex OpenAPI reference, and Gradle wrapper; discarding Codex's minified prototype code).
+1. **Clean-slate rebuild**: Start fresh from 0 inside the Readex repository (keeping the visual design system, MangaDex OpenAPI reference, and Gradle wrapper; discarding Codex's minified prototype code).
 2. **Application ID & Brand**: `dev.nestorida.readex` (matches `dev.nestorida.notes`), app name **Readex**, refreshed editorial adaptive icon.
 3. **Content ratings**: `safe`, `suggestive`, and `erotica` are available and configurable in Rules (all three enabled by default); **`pornographic` is permanently excluded** from catalog queries, library sync, and downloads.
 4. **Offline storage model (Phase 3)**: Direct user-chosen visible folder via Android SAF (`Readex/<manga>/Ch 061 [EN].cbz`), staging downloads in app cache before atomic publish into SAF.

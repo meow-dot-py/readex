@@ -1,31 +1,64 @@
 # Readex
 
-Personal Android manga reader for MangaDex built in Kotlin and Jetpack Compose (`minSdk 26`, `targetSdk 36`).
+A native Android manga reader for [MangaDex](https://mangadex.org/) built with **Kotlin + Jetpack Compose**, featuring personal OAuth sync, controlled offline CBZ downloads via SAF, advanced search, biometric app lock, and automated next-chapter checks.
 
-## Current Status
+---
 
-Readex was migrated here from an early Codex prototype covering a rough Phase 1–2 baseline (online MangaDex browsing, OAuth personal client sign-in, basic library sync, and a functional reader). The codebase is currently queued for an architectural and visual overhaul before implementing Phase 3 (offline CBZ downloads) and Phase 4 (next-chapter automation and notifications).
+## Features
 
-See:
-- [`docs/PLAN.md`](docs/PLAN.md) — Engineering roadmap, architecture target, audit notes, and open decisions.
-- [`docs/DESIGN.md`](docs/DESIGN.md) — Visual design tokens and UI spec distilled from [`docs/design/Readex.html`](docs/design/Readex.html).
-- [`AGENTS.md`](AGENTS.md) — Conventions and instructions for coding agents working in this repo.
+* **Direct MangaDex & MangaDex@Home integration** — runs directly on-device with no intermediary backend, respecting global API rate limits and `@Home` image telemetry reporting.
+* **Personal OAuth sign-in & library sync** — supports MangaDex Personal OAuth Clients (`client_id`, `client_secret`, username/password + optional TOTP); passwords are discarded immediately and tokens/secrets are encrypted at rest with **Android Keystore (`AES/GCM/NoPadding`)**.
+* **Privacy & security** — optional biometric app lock and `FLAG_SECURE` on sensitive/credential screens.
+* **Advanced discovery & search** — tag/demographic/status filters, search operators, and author profiles.
+* **Reader experience** — smooth paged and vertical reading modes, 1-finger pan, chapter end-card, and scanlation group attribution (opening external chapters in the system browser).
+* **Controlled offline CBZ downloads** — saves chapters as standard `.cbz` archives via Android's Storage Access Framework (SAF) with instant race-free pause/resume.
+* **Next-chapter automation** — rule engine with periodic WorkManager background checks and new-chapter notifications.
 
-## Build & Test
+---
+
+## Download
+
+Grab the latest signed APK from the [Releases](https://github.com/meow-dot-py/readex/releases/latest) page.
+
+---
+
+## Tech Stack
+
+* **Language / UI:** Kotlin, Jetpack Compose (Material 3), Navigation Compose
+* **Data & Media:** OkHttp, Coil, Room + KSP, DataStore, WorkManager
+* **Security:** `AndroidKeyStore` (`AES/GCM/NoPadding`), `androidx.biometric`, `FLAG_SECURE`
+* **Targets:** Android 8.0+ (`minSdk = 26`, `targetSdk = 36`, `compileSdk = 36`)
+
+---
+
+## Documentation
+
+* [`docs/PLAN.md`](docs/PLAN.md) — Architecture, roadmap, and engineering notes.
+* [`docs/DESIGN.md`](docs/DESIGN.md) — Dark editorial design tokens and screen specs.
+* [`AGENTS.md`](AGENTS.md) — Repository conventions for coding agents.
+
+---
+
+## Building & Testing
 
 Requires **JDK 17** and **Android SDK Platform 36**.
 
-```powershell
-.\gradlew.bat assembleDebug
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+```bash
+# Run JVM unit tests
+./gradlew :app:testDebugUnitTest
+
+# Build debug APK
+./gradlew :app:assembleDebug
+
+# Build signed release APK (uses keystore.properties when present)
+./gradlew :app:assembleRelease
+
+# Run instrumentation tests on a connected device/emulator
+./gradlew :app:connectedDebugAndroidTest
 ```
 
-Run instrumentation tests against a connected device or emulator:
-
-```powershell
-.\gradlew.bat connectedDebugAndroidTest
-```
+---
 
 ## License
 
-MIT — Copyright (c) 2026 Johann 'M' Nestorida. See [`LICENSE`](LICENSE).
+MIT — Copyright (c) 2026 Johann 'M' Nestorida. See [LICENSE](LICENSE).
