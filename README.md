@@ -42,12 +42,6 @@ Grab the latest signed APK from [Releases](https://github.com/meow-dot-py/readex
 * **Security:** `AndroidKeyStore` (`AES/GCM/NoPadding`), `androidx.biometric`, `FLAG_SECURE`
 * **Targets:** Android 8.0+ (`minSdk = 26`, `targetSdk = 36`, `compileSdk = 36`)
 
-## Documentation
-
-* [`docs/PLAN.md`](docs/PLAN.md) — Architecture, roadmap, and engineering notes.
-* [`docs/DESIGN.md`](docs/DESIGN.md) — Dark editorial design tokens and screen specs.
-* [`AGENTS.md`](AGENTS.md) — Repository conventions for coding agents.
-
 ## Building & Testing
 
 Requires **JDK 17** and **Android SDK Platform 36**.
